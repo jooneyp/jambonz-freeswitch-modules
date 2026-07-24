@@ -70,6 +70,10 @@ struct private_data {
 	int bidirectional_audio_stream;
   int bidirectional_audio_sample_rate;
   int clear_bidirectional_audio_buffer;
+
+  // Optional PSTN final-frame waveform detector. Kept opaque so the C module
+  // ABI does not expose C++ types.
+  void *waveform_endpoint_detector;
 };
 
 typedef struct private_data private_t;
