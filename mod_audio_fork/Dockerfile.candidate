@@ -1,0 +1,72 @@
+FROM drachtio/drachtio-freeswitch-base@sha256:221f0c535e6d09bdf2f104b917a9b751131c3e54145d19b4d1afe9dee7bf89fd AS build
+
+ARG SOURCE_DATE_EPOCH
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
+ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/freeswitch/lib
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --reinstall \
+      libc6-dev=2.31-13+deb11u14 \
+      linux-libc-dev=5.10.259-1 \
+      libstdc++-10-dev=10.2.1-6 \
+      libssl-dev=1.1.1w-0+deb11u8 \
+      libspeex-dev=1.2~rc1.2-1.1 \
+      libspeexdsp-dev=1.2~rc1.2-1.1 \
+      libboost1.74-dev=1.74.0-9 \
+      cmake=3.18.4-2+deb11u1 \
+      cmake-data=3.18.4-2+deb11u1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git init -q /tmp/libwebsockets \
+    && git -C /tmp/libwebsockets remote add origin https://github.com/warmcat/libwebsockets.git \
+    && git -C /tmp/libwebsockets fetch -q --depth 1 origin 4415e84c095857629863804e941b9e1c2e9347ef \
+    && git -C /tmp/libwebsockets checkout -q FETCH_HEAD \
+    && test "$(git -C /tmp/libwebsockets rev-parse HEAD)" = "4415e84c095857629863804e941b9e1c2e9347ef" \
+    && /usr/bin/cmake \
+      -S /tmp/libwebsockets \
+      -B /tmp/libwebsockets-build \
+      -DLWS_WITHOUT_TESTAPPS=ON \
+      -DLWS_WITH_MINIMAL_EXAMPLES=OFF
+
+WORKDIR /src/mod_audio_fork
+COPY mod_audio_fork/ ./
+
+RUN set -eu; \
+    mkdir -p /tmp/obj /out; \
+    common_flags="-fPIC -O2 -g -fno-record-gcc-switches -ffile-prefix-map=/src=. -I/usr/local/freeswitch/include/freeswitch -I/tmp/libwebsockets/include -I/tmp/libwebsockets-build"; \
+    g++ -std=c++11 -Wall -Wextra -Werror \
+      tests/waveform_endpoint_test.cpp waveform_endpoint.cpp \
+      -o /tmp/waveform_endpoint_test; \
+    /tmp/waveform_endpoint_test > /out/waveform_endpoint_test.txt; \
+    g++ -std=c++11 -Wall -Wextra -Werror \
+      tests/audio_epoch_invalidation_test.cpp waveform_endpoint.cpp \
+      -o /tmp/audio_epoch_invalidation_test; \
+    /tmp/audio_epoch_invalidation_test > /out/audio_epoch_invalidation_test.txt; \
+    g++ -std=c++11 -Wall -Wextra -Werror \
+      tests/resampler_boundary_test.cpp waveform_endpoint.cpp \
+      -lspeexdsp -o /tmp/resampler_boundary_test; \
+    /tmp/resampler_boundary_test > /out/resampler_boundary_test.txt; \
+    gcc ${common_flags} -c mod_audio_fork.c -o /tmp/obj/mod_audio_fork.o; \
+    for file in lws_glue.cpp parser.cpp audio_pipe.cpp vector_math.cpp waveform_endpoint.cpp; do \
+      g++ ${common_flags} -std=c++11 -c "${file}" -o "/tmp/obj/${file%.cpp}.o"; \
+    done; \
+    g++ -shared -Wl,--no-undefined -Wl,--build-id=sha1 \
+      -o /out/mod_audio_fork.so /tmp/obj/*.o \
+      -L/usr/local/freeswitch/lib -lfreeswitch \
+      -L/usr/local/lib -lwebsockets \
+      -lboost_system -lboost_thread -lspeexdsp -pthread; \
+    sha256sum /out/mod_audio_fork.so > /out/mod_audio_fork.so.sha256; \
+    { \
+      echo "builder_image=drachtio/drachtio-freeswitch-base@sha256:221f0c535e6d09bdf2f104b917a9b751131c3e54145d19b4d1afe9dee7bf89fd"; \
+      echo "libwebsockets_commit=4415e84c095857629863804e941b9e1c2e9347ef"; \
+      /usr/local/freeswitch/bin/freeswitch -version; \
+      gcc --version | head -1; \
+      g++ --version | head -1; \
+      dpkg-query -W -f='${Package}=${Version}\n' \
+        libc6-dev linux-libc-dev libstdc++-10-dev libssl-dev \
+        libspeex-dev libspeexdsp-dev libboost1.74-dev cmake cmake-data; \
+      readelf -d /out/mod_audio_fork.so | grep NEEDED; \
+    } > /out/provenance.txt
+
+FROM scratch AS artifact
+COPY --from=build /out/ /

@@ -12,12 +12,14 @@
 #include <fstream>
 #include <sstream>
 #include <regex>
+#include <cmath>
 
 #include "base64.hpp"
 #include "parser.hpp"
 #include "mod_audio_fork.h"
 #include "audio_pipe.hpp"
 #include "vector_math.h"
+#include "waveform_endpoint.h"
 
 #include <boost/circular_buffer.hpp>
 
@@ -40,6 +42,89 @@ namespace {
   static unsigned int idxCallCount = 0;
   static uint32_t playCount = 0;
 
+  static audio_fork::WaveformEndpointDetector* waveform_detector(
+      private_t* tech_pvt) {
+    return static_cast<audio_fork::WaveformEndpointDetector*>(
+        tech_pvt->waveform_endpoint_detector);
+  }
+
+  static audio_fork::AudioEpochInvalidation* audio_epoch_invalidation(
+      private_t* tech_pvt) {
+    return static_cast<audio_fork::AudioEpochInvalidation*>(
+        tech_pvt->audio_epoch_invalidation);
+  }
+
+  static bool parse_uint64_field(cJSON* json, const char* name,
+      uint64_t* value) {
+    cJSON* item = cJSON_GetObjectItem(json, name);
+    if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) ||
+        item->valuedouble < 1.0 ||
+        item->valuedouble > 9007199254740991.0 ||
+        std::floor(item->valuedouble) != item->valuedouble) {
+      return false;
+    }
+    *value = static_cast<uint64_t>(item->valuedouble);
+    return true;
+  }
+
+  static bool parse_double_field(cJSON* json, const char* name,
+      double* value) {
+    cJSON* item = cJSON_GetObjectItem(json, name);
+    if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble)) {
+      return false;
+    }
+    *value = item->valuedouble;
+    return true;
+  }
+
+  static bool parse_waveform_epoch_config(cJSON* json,
+      audio_fork::WaveformEpochConfig* config) {
+    cJSON* version = cJSON_GetObjectItem(json, "version");
+    cJSON* thresholdId = cJSON_GetObjectItem(json, "threshold_id");
+    if (!cJSON_IsNumber(version) || version->valuedouble != 1.0 ||
+        !cJSON_IsString(thresholdId) || !thresholdId->valuestring ||
+        !parse_uint64_field(json, "call_epoch", &config->call_epoch) ||
+        !parse_uint64_field(json, "response_epoch",
+            &config->response_epoch) ||
+        !parse_double_field(json, "floor_rms", &config->floor_rms) ||
+        !parse_double_field(json, "threshold_rms",
+            &config->threshold_rms)) {
+      return false;
+    }
+    config->threshold_id.assign(thresholdId->valuestring);
+    return audio_fork::WaveformEndpointDetector::valid_config(*config);
+  }
+
+  static bool parse_audio_epoch_token(cJSON* json,
+      audio_fork::AudioEpochToken* token) {
+    cJSON* version = cJSON_GetObjectItem(json, "version");
+    return cJSON_IsNumber(version) && version->valuedouble == 1.0 &&
+        parse_uint64_field(json, "call_epoch", &token->call_epoch) &&
+        parse_uint64_field(json, "response_epoch", &token->response_epoch);
+  }
+
+  static std::string audio_epoch_receipt_json(
+      const audio_fork::AudioEpochReceipt& receipt) {
+    std::ostringstream json;
+    json << "{\"type\":\"audio_epoch_invalidated\",\"version\":1"
+         << ",\"call_epoch\":" << receipt.token.call_epoch
+         << ",\"response_epoch\":" << receipt.token.response_epoch
+         << ",\"result\":\"" << receipt.result << "\""
+         << ",\"dropped_prebuffer_samples\":"
+         << receipt.dropped_prebuffer_samples
+         << ",\"prebuffer_sample_rate_hz\":"
+         << receipt.prebuffer_sample_rate_hz
+         << ",\"dropped_playout_samples_8k\":"
+         << receipt.dropped_playout_samples_8k
+         << ",\"playout_sample_rate_hz\":"
+         << receipt.playout_sample_rate_hz
+         << ",\"phone_sample_rate_hz\":"
+         << receipt.phone_sample_rate_hz
+         << ",\"write_frame_boundary_end_phone_sample_8k\":"
+         << receipt.write_frame_boundary_end_phone_sample_8k << "}";
+    return json.str();
+  }
+
   static bool markCountExceeded(private_t* tech_pvt) {
     if (nullptr != tech_pvt->pVecMarksInUse) {
       std::deque<std::string>* pVecMarksInUse = static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksInUse);
@@ -49,29 +134,145 @@ namespace {
     return false;
   }
 
-  switch_status_t processIncomingBinary(private_t* tech_pvt, switch_core_session_t* session, const char* message, size_t dataLength) {
-    std::vector<uint8_t> data;
-
-    // Prepend the set-aside byte if there is one
-    if (tech_pvt->has_set_aside_byte) {
-        data.push_back(tech_pvt->set_aside_byte);
-        tech_pvt->has_set_aside_byte = false;
+  static switch_status_t flushIncomingPrebuffer(private_t* tech_pvt,
+      bool forceTerminalFlush, bool* resamplerUncertain) {
+    CircularBuffer_t* cBuffer =
+        static_cast<CircularBuffer_t*>(tech_pvt->streamingPreBuffer);
+    if (resamplerUncertain) {
+      *resamplerUncertain = false;
+    }
+    if (cBuffer->empty()) {
+      return SWITCH_STATUS_SUCCESS;
     }
 
-    // Append the new incoming message
-    data.insert(data.end(), message, message + dataLength);
-
-    // Check if the total data length is now odd
-    if (data.size() % 2 != 0) {
-        // Set aside the last byte
-        tech_pvt->set_aside_byte = data.back();
-        tech_pvt->has_set_aside_byte = true;
-        data.pop_back(); // Remove the last byte from the data vector
+    if (!forceTerminalFlush &&
+        cBuffer->size() <
+            static_cast<size_t>(tech_pvt->streamingPreBufSize)) {
+      return SWITCH_STATUS_SUCCESS;
     }
 
-    // Convert the data to 16-bit elements
-    const uint16_t* data_uint16 = reinterpret_cast<const uint16_t*>(data.data());
-    size_t numSamples = data.size() / sizeof(uint16_t);
+    tech_pvt->streamingPreBufSize =
+        320 * tech_pvt->downscale_factor * 2;
+
+    const size_t inputSamples = audio_fork::resampler_input_count(
+        cBuffer->size(), tech_pvt->downscale_factor, forceTerminalFlush);
+    std::vector<uint16_t> leftoverSamples;
+    const size_t numLeftoverSamples = cBuffer->size() - inputSamples;
+    if (numLeftoverSamples > 0) {
+      leftoverSamples.assign(cBuffer->end() - numLeftoverSamples,
+          cBuffer->end());
+      cBuffer->resize(inputSamples);
+    }
+
+    std::vector<int16_t> out;
+    try {
+      if (tech_pvt->bidirectional_audio_resampler) {
+        std::vector<int16_t> in;
+        in.assign(cBuffer->begin(), cBuffer->end());
+        out.resize(in.size() * 6);
+
+        spx_uint32_t in_len = in.size();
+        spx_uint32_t out_len = out.size();
+        const int result = speex_resampler_process_interleaved_int(
+            tech_pvt->bidirectional_audio_resampler, in.data(), &in_len,
+            out.data(), &out_len);
+        if (forceTerminalFlush &&
+            (result != RESAMPLER_ERR_SUCCESS || in_len != in.size())) {
+          if (resamplerUncertain) {
+            *resamplerUncertain = true;
+          }
+        }
+        out.resize(out_len);
+      } else {
+        out.assign(cBuffer->begin(), cBuffer->end());
+      }
+    } catch (const std::exception& e) {
+      if (resamplerUncertain) {
+        *resamplerUncertain = true;
+      }
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+          "Error resampling incoming binary message: %s\n", e.what());
+      return SWITCH_STATUS_FALSE;
+    } catch (...) {
+      if (resamplerUncertain) {
+        *resamplerUncertain = true;
+      }
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+          "Error resampling incoming binary message\n");
+      return SWITCH_STATUS_FALSE;
+    }
+
+    switch_status_t lockStatus = SWITCH_STATUS_FALSE;
+    if (nullptr != tech_pvt->mutex) {
+      lockStatus = forceTerminalFlush
+          ? switch_mutex_lock(tech_pvt->mutex)
+          : switch_mutex_trylock(tech_pvt->mutex);
+    }
+    if (lockStatus != SWITCH_STATUS_SUCCESS) {
+      if (forceTerminalFlush && resamplerUncertain) {
+        *resamplerUncertain = true;
+      }
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
+          "Failed to get mutex while flushing incoming audio\n");
+      return forceTerminalFlush ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
+    }
+
+    CircularBuffer_t *playoutBuffer =
+        static_cast<CircularBuffer_t*>(tech_pvt->streamingPlayoutBuffer);
+    try {
+      if (playoutBuffer->capacity() - playoutBuffer->size() < out.size()) {
+        const size_t newCapacity = playoutBuffer->size() +
+            std::max(out.size(), static_cast<size_t>(BUFFER_GROW_SIZE));
+        playoutBuffer->set_capacity(newCapacity);
+      }
+      playoutBuffer->insert(playoutBuffer->end(), out.begin(), out.end());
+      audio_fork::WaveformEndpointDetector* detector =
+          waveform_detector(tech_pvt);
+      if (detector) {
+        detector->note_samples_enqueued(out.size());
+      }
+    } catch (const std::exception& e) {
+      switch_mutex_unlock(tech_pvt->mutex);
+      cBuffer->clear();
+      if (resamplerUncertain) {
+        *resamplerUncertain = true;
+      }
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+          "Error processing incoming binary message: %s\n", e.what());
+      return SWITCH_STATUS_FALSE;
+    } catch (...) {
+      switch_mutex_unlock(tech_pvt->mutex);
+      cBuffer->clear();
+      if (resamplerUncertain) {
+        *resamplerUncertain = true;
+      }
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+          "Error processing incoming binary message\n");
+      return SWITCH_STATUS_FALSE;
+    }
+    switch_mutex_unlock(tech_pvt->mutex);
+
+    cBuffer->clear();
+    if (!leftoverSamples.empty()) {
+      cBuffer->insert(cBuffer->end(), leftoverSamples.begin(),
+          leftoverSamples.end());
+    }
+    return SWITCH_STATUS_SUCCESS;
+  }
+
+  switch_status_t processIncomingBinary(private_t* tech_pvt,
+      switch_core_session_t* session, const char* message, size_t dataLength) {
+    (void)session;
+    if (!tech_pvt->input_mutex ||
+        switch_mutex_lock(tech_pvt->input_mutex) != SWITCH_STATUS_SUCCESS) {
+      return SWITCH_STATUS_FALSE;
+    }
+    bool hasOddByte = tech_pvt->has_set_aside_byte;
+    std::vector<int16_t> decoded = audio_fork::decode_pcm16_fragment(
+        reinterpret_cast<const uint8_t*>(message), dataLength,
+        &tech_pvt->set_aside_byte, &hasOddByte);
+    tech_pvt->has_set_aside_byte = hasOddByte;
+    const size_t numSamples = decoded.size();
 
     // Access the prebuffer
     CircularBuffer_t* cBuffer = static_cast<CircularBuffer_t*>(tech_pvt->streamingPreBuffer);
@@ -88,7 +289,7 @@ namespace {
       pVecMarksInUse->insert(pVecMarksInUse->end(), pVecMarksInInventory->begin(), pVecMarksInInventory->end());
       pVecMarksInInventory->clear();
     }
-  
+
     // Ensure the prebuffer has enough capacity
     if (cBuffer->capacity() - cBuffer->size() < numSamples + numMarkers) {
         size_t newCapacity = cBuffer->size() + std::max(numSamples + numMarkers, (size_t)BUFFER_GROW_SIZE);
@@ -101,105 +302,11 @@ namespace {
     }
 
     // Append the data to the prebuffer
-    cBuffer->insert(cBuffer->end(), data_uint16, data_uint16 + numSamples);
-    //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Appended %zu 16-bit samples to the prebuffer.\n", numSamples);
-
-    // if we haven't reached threshold amount of prebuffered data, return
-    if (cBuffer->size() < tech_pvt->streamingPreBufSize) {
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Prebuffered data is below threshold %u, returning.\n", tech_pvt->streamingPreBufSize);
-        return SWITCH_STATUS_SUCCESS;
-    }
-
-    //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Prebuffered data samples %u is above threshold %u, prepare to playout.\n", cBuffer->size(), tech_pvt->streamingPreBufSize);
-
-    // after initial pre-buffering, rachet down the threshold to 40ms
-    tech_pvt->streamingPreBufSize = 320 * tech_pvt->downscale_factor * 2;
-
-    // Check for downsampling factor
-    size_t downsample_factor = tech_pvt->downscale_factor;
-
-    // Calculate the number of samples that can be evenly divided by the downsample factor
-    size_t numCompleteSamples = (cBuffer->size() / downsample_factor) * downsample_factor;
-
-    // Handle leftover samples
-    std::vector<uint16_t> leftoverSamples;
-    size_t numLeftoverSamples = cBuffer->size() - numCompleteSamples;
-    if (numLeftoverSamples > 0) {
-        leftoverSamples.assign(cBuffer->end() - numLeftoverSamples, cBuffer->end());
-        cBuffer->resize(numCompleteSamples);
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Temporarily removing %u leftover samples due to downsampling.\n", numLeftoverSamples);
-    }
-
-    // resample if necessary
-    std::vector<int16_t> out;
-    try {
-      if (tech_pvt->bidirectional_audio_resampler) {
-        // Improvement: Use assign to convert circular buffer to vector for resampling
-        std::vector<int16_t> in;
-        in.assign(cBuffer->begin(), cBuffer->end()); 
-        out.resize(in.size() * 6); // max upsampling would be from 8k -> 48k
-
-        spx_uint32_t in_len = in.size();
-        spx_uint32_t out_len = out.size();
-
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resampling %u samples into a buffer that can hold %u samples\n", in.size(), out_len);
-
-        speex_resampler_process_interleaved_int(tech_pvt->bidirectional_audio_resampler, in.data(), &in_len, out.data(), &out_len);
-
-        // Resize the output buffer to match the output length from resampler
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resizing output buffer from %u to %u samples\n", in.size(), out_len);
-
-        out.resize(out_len);
-      }
-      else {
-        // If no resampling is needed, copy the data from the prebuffer to the output buffer
-        out.assign(cBuffer->begin(), cBuffer->end());
-      }
-    } catch (const std::exception& e) {
-      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error resampling incoming binary message: %s\n", e.what());
-      return SWITCH_STATUS_FALSE;
-    } catch (...) {
-      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error resampling incoming binary message\n");
-      return SWITCH_STATUS_FALSE;
-    }
-
-    if (nullptr != tech_pvt->mutex && switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
-      CircularBuffer_t *playoutBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
-
-      try {
-        // Resize the buffer if necessary
-        if (playoutBuffer->capacity() - playoutBuffer->size() < out.size()) {
-          size_t newCapacity = playoutBuffer->size() + std::max(out.size(), (size_t)BUFFER_GROW_SIZE);
-          playoutBuffer->set_capacity(newCapacity);
-          //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Resized playout buffer to new capacity: %zu\n", newCapacity);
-        }
-        // Push the data into the buffer.
-        playoutBuffer->insert(playoutBuffer->end(), out.begin(), out.end());
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Appended %zu 16-bit samples to the playout buffer.\n", out.size());
-      } catch (const std::exception& e) {
-        switch_mutex_unlock(tech_pvt->mutex);
-        cBuffer->clear();
-        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error processing incoming binary message: %s\n", e.what());
-        return SWITCH_STATUS_FALSE;
-      } catch (...) {
-        switch_mutex_unlock(tech_pvt->mutex);
-        cBuffer->clear();
-        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error processing incoming binary message\n");
-        return SWITCH_STATUS_FALSE;
-      }
-      switch_mutex_unlock(tech_pvt->mutex);
-      cBuffer->clear();
-
-      // Put the leftover samples back in the prebuffer for the next time
-      if (!leftoverSamples.empty()) {
-          cBuffer->insert(cBuffer->end(), leftoverSamples.begin(), leftoverSamples.end());
-          //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Put back %u leftover samples into the prebuffer.\n", leftoverSamples.size());
-      }
-      return SWITCH_STATUS_SUCCESS;
-    }
-    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Failed to get mutext (temp)\n");
-
-    return SWITCH_STATUS_SUCCESS;
+    cBuffer->insert(cBuffer->end(), decoded.begin(), decoded.end());
+    const switch_status_t status =
+        flushIncomingPrebuffer(tech_pvt, false, nullptr);
+    switch_mutex_unlock(tech_pvt->input_mutex);
+    return status;
   }
 
   void processIncomingMessage(private_t* tech_pvt, switch_core_session_t* session, const char* message) {
@@ -209,7 +316,162 @@ namespace {
     if (json) {
       switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "(%u) processIncomingMessage - received %s message %s\n", tech_pvt->id, type.c_str(), message);
       cJSON* jsonData = cJSON_GetObjectItem(json, "data");
-      if (0 == type.compare("playAudio") &&
+      if (0 == type.compare("audio_epoch_begin")) {
+        audio_fork::WaveformEndpointDetector* detector =
+            waveform_detector(tech_pvt);
+        audio_fork::AudioEpochInvalidation* ledger =
+            audio_epoch_invalidation(tech_pvt);
+        audio_fork::AudioEpochToken token;
+        audio_fork::WaveformEpochConfig config;
+        bool noPendingMarks = true;
+        if (tech_pvt->pVecMarksInInventory) {
+          std::deque<std::string>* inventory =
+              static_cast<std::deque<std::string>*>(
+                  tech_pvt->pVecMarksInInventory);
+          std::deque<std::string>* inUse =
+              static_cast<std::deque<std::string>*>(
+                  tech_pvt->pVecMarksInUse);
+          noPendingMarks = inventory->empty() && inUse->empty();
+        }
+        if (!ledger || !tech_pvt->input_mutex || tech_pvt->sampling != 8000 ||
+            !parse_audio_epoch_token(json, &token) ||
+            switch_mutex_lock(tech_pvt->input_mutex) != SWITCH_STATUS_SUCCESS) {
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_begin rejected fail-open\n", tech_pvt->id);
+        } else if (ledger->binary_audio_allowed() &&
+                   ledger->current_token() == token) {
+          switch_mutex_unlock(tech_pvt->input_mutex);
+        } else if (!ledger->begin(token)) {
+          switch_mutex_unlock(tech_pvt->input_mutex);
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_begin token rejected fail-open\n",
+              tech_pvt->id);
+        } else if (!detector || tech_pvt->has_set_aside_byte ||
+                   !noPendingMarks || !parse_waveform_epoch_config(json, &config) ||
+                   !detector->can_begin(config)) {
+          if (detector && detector->epoch_open()) {
+            detector->suppress();
+          }
+          switch_mutex_unlock(tech_pvt->input_mutex);
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_begin waveform measurement suppressed\n",
+              tech_pvt->id);
+        } else {
+          bool resamplerUncertain = false;
+          const switch_status_t flushStatus = flushIncomingPrebuffer(
+              tech_pvt, true, &resamplerUncertain);
+          if (flushStatus != SWITCH_STATUS_SUCCESS ||
+              resamplerUncertain || !detector->begin(config)) {
+            detector->suppress();
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_begin flush rejected fail-open\n",
+                tech_pvt->id);
+          }
+          switch_mutex_unlock(tech_pvt->input_mutex);
+        }
+      }
+      else if (0 == type.compare("audio_epoch_end")) {
+        audio_fork::WaveformEndpointDetector* detector =
+            waveform_detector(tech_pvt);
+        audio_fork::AudioEpochInvalidation* ledger =
+            audio_epoch_invalidation(tech_pvt);
+        audio_fork::AudioEpochToken token;
+        audio_fork::WaveformEpochConfig config;
+        if (!ledger || !tech_pvt->input_mutex ||
+            !parse_audio_epoch_token(json, &token) ||
+            switch_mutex_lock(tech_pvt->input_mutex) != SWITCH_STATUS_SUCCESS) {
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_end rejected fail-open\n", tech_pvt->id);
+        } else if (!ledger->end(token)) {
+          switch_mutex_unlock(tech_pvt->input_mutex);
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_end token rejected fail-open\n",
+              tech_pvt->id);
+        } else {
+          if (detector && parse_waveform_epoch_config(json, &config) &&
+              detector->can_end(config)) {
+            bool resamplerUncertain = false;
+            const bool oddByteUncertain = tech_pvt->has_set_aside_byte;
+            const switch_status_t flushStatus = flushIncomingPrebuffer(
+                tech_pvt, true, &resamplerUncertain);
+            detector->end(config, oddByteUncertain,
+                resamplerUncertain ||
+                flushStatus != SWITCH_STATUS_SUCCESS);
+          } else if (detector) {
+            detector->suppress();
+          }
+          switch_mutex_unlock(tech_pvt->input_mutex);
+        }
+      }
+      else if (0 == type.compare("audio_epoch_invalidate")) {
+        audio_fork::AudioEpochInvalidation* ledger =
+            audio_epoch_invalidation(tech_pvt);
+        audio_fork::AudioEpochToken token;
+        bool queueReceipt = false;
+        std::string receiptJson;
+        if (!ledger || !tech_pvt->input_mutex || !tech_pvt->mutex ||
+            tech_pvt->sampling != 8000 ||
+            !parse_audio_epoch_token(json, &token) ||
+            switch_mutex_lock(tech_pvt->input_mutex) != SWITCH_STATUS_SUCCESS) {
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_invalidate rejected fail-open\n",
+              tech_pvt->id);
+        } else if (switch_mutex_lock(tech_pvt->mutex) != SWITCH_STATUS_SUCCESS) {
+          switch_mutex_unlock(tech_pvt->input_mutex);
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+              "(%u) audio_epoch_invalidate could not enter critical section\n",
+              tech_pvt->id);
+        } else {
+          CircularBuffer_t* prebuffer =
+              static_cast<CircularBuffer_t*>(tech_pvt->streamingPreBuffer);
+          CircularBuffer_t* playout =
+              static_cast<CircularBuffer_t*>(tech_pvt->streamingPlayoutBuffer);
+          audio_fork::AudioEpochMediaState media{};
+          media.prebuffer_samples = prebuffer ? prebuffer->size() : 0;
+          media.prebuffer_sample_rate_hz =
+              tech_pvt->bidirectional_audio_sample_rate > 0
+                  ? tech_pvt->bidirectional_audio_sample_rate : 8000;
+          media.playout_samples_8k = playout ? playout->size() : 0;
+          media.has_set_aside_byte = tech_pvt->has_set_aside_byte;
+          media.resampler_has_memory =
+              tech_pvt->bidirectional_audio_resampler != nullptr;
+          media.waveform_measurement_enabled = waveform_detector(tech_pvt) != nullptr;
+          media.write_frame_boundary_end_phone_sample_8k =
+              ledger->write_frame_boundary_end_phone_sample_8k();
+          const audio_fork::AudioEpochReceipt receipt =
+              ledger->invalidate(token, &media);
+          if (receipt.result == "applied") {
+            if (prebuffer) prebuffer->clear();
+            if (playout) playout->clear();
+            tech_pvt->set_aside_byte = 0;
+            tech_pvt->has_set_aside_byte = 0;
+            if (tech_pvt->bidirectional_audio_resampler) {
+              speex_resampler_reset_mem(tech_pvt->bidirectional_audio_resampler);
+            }
+            if (waveform_detector(tech_pvt)) {
+              waveform_detector(tech_pvt)->suppress();
+            }
+          }
+          receiptJson = audio_epoch_receipt_json(receipt);
+          switch_mutex_unlock(tech_pvt->mutex);
+          switch_mutex_unlock(tech_pvt->input_mutex);
+          queueReceipt = true;
+        }
+        if (queueReceipt) {
+          drachtio::AudioPipe* pAudioPipe =
+              static_cast<drachtio::AudioPipe*>(tech_pvt->pAudioPipe);
+          if (pAudioPipe) {
+            pAudioPipe->bufferForSending(receiptJson.c_str());
+            if (ledger->receipt_available()) {
+              if (switch_mutex_lock(tech_pvt->input_mutex) == SWITCH_STATUS_SUCCESS) {
+                ledger->receipt_queued();
+                switch_mutex_unlock(tech_pvt->input_mutex);
+              }
+            }
+          }
+        }
+      }
+      else if (0 == type.compare("playAudio") &&
         // playAudio is enabled and there is no bidirectional audio from stream is enabled.
         tech_pvt->bidirectional_audio_enable &&
         !tech_pvt->bidirectional_audio_stream) {
@@ -299,6 +561,15 @@ namespace {
         tech_pvt->clear_bidirectional_audio_buffer = true;
       }
       else if (0 == type.compare("mark")) {
+        audio_fork::WaveformEndpointDetector* detector =
+            waveform_detector(tech_pvt);
+        if (detector && detector->enabled()) {
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+              "(%u) processIncomingMessage - ignoring legacy in-band mark "
+              "while waveform sidecar is enabled\n", tech_pvt->id);
+          cJSON_Delete(json);
+          return;
+        }
         cJSON* data = cJSON_GetObjectItem(json, "data");
         if (data) {
           cJSON* name = cJSON_GetObjectItem(data, "name");
@@ -411,6 +682,9 @@ namespace {
             case drachtio::AudioPipe::CONNECT_FAIL:
             {
               // first thing: we can no longer access the AudioPipe
+              if (waveform_detector(tech_pvt)) {
+                waveform_detector(tech_pvt)->disconnect();
+              }
               std::stringstream json;
               json << "{\"reason\":\"" << message << "\"}";
               tech_pvt->pAudioPipe = nullptr;
@@ -420,12 +694,18 @@ namespace {
             break;
             case drachtio::AudioPipe::CONNECTION_DROPPED:
               // first thing: we can no longer access the AudioPipe
+              if (waveform_detector(tech_pvt)) {
+                waveform_detector(tech_pvt)->disconnect();
+              }
               tech_pvt->pAudioPipe = nullptr;
               tech_pvt->responseHandler(session, EVENT_DISCONNECT, NULL);
               switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE, "connection dropped from far end\n");
             break;
             case drachtio::AudioPipe::CONNECTION_CLOSED_GRACEFULLY:
               // first thing: we can no longer access the AudioPipe
+              if (waveform_detector(tech_pvt)) {
+                waveform_detector(tech_pvt)->disconnect();
+              }
               tech_pvt->pAudioPipe = nullptr;
               switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "connection closed gracefully\n");
             break;
@@ -478,6 +758,10 @@ namespace {
     tech_pvt->bidirectional_audio_stream = bidirectional_audio_stream;
     tech_pvt->bidirectional_audio_sample_rate = bidirectional_audio_sample_rate;
     tech_pvt->clear_bidirectional_audio_buffer = false;
+    tech_pvt->waveform_endpoint_detector = static_cast<void *>(
+        new audio_fork::WaveformEndpointDetector());
+    tech_pvt->audio_epoch_invalidation = static_cast<void *>(
+        new audio_fork::AudioEpochInvalidation());
     tech_pvt->has_set_aside_byte = 0;
     tech_pvt->downscale_factor = 1;
     if (bidirectional_audio_sample_rate > sampling) {
@@ -504,7 +788,10 @@ namespace {
 
     tech_pvt->pAudioPipe = static_cast<void *>(ap);
 
-    switch_mutex_init(&tech_pvt->mutex, SWITCH_MUTEX_NESTED, switch_core_session_get_pool(session));
+    switch_mutex_init(&tech_pvt->input_mutex, SWITCH_MUTEX_NESTED,
+        switch_core_session_get_pool(session));
+    switch_mutex_init(&tech_pvt->mutex, SWITCH_MUTEX_NESTED,
+        switch_core_session_get_pool(session));
 
     if (desiredSampling != sampling) {
       switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "(%u) resampling from %u to %u\n", tech_pvt->id, sampling, desiredSampling);
@@ -546,6 +833,10 @@ namespace {
       switch_mutex_destroy(tech_pvt->mutex);
       tech_pvt->mutex = nullptr;
     }
+    if (tech_pvt->input_mutex) {
+      switch_mutex_destroy(tech_pvt->input_mutex);
+      tech_pvt->input_mutex = nullptr;
+    }
     if (tech_pvt->streamingPlayoutBuffer) {
       CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
       delete cBuffer;
@@ -555,6 +846,14 @@ namespace {
       CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPreBuffer;
       delete cBuffer;
       tech_pvt->streamingPreBuffer = nullptr;
+    }
+    if (tech_pvt->waveform_endpoint_detector) {
+      delete waveform_detector(tech_pvt);
+      tech_pvt->waveform_endpoint_detector = nullptr;
+    }
+    if (tech_pvt->audio_epoch_invalidation) {
+      delete audio_epoch_invalidation(tech_pvt);
+      tech_pvt->audio_epoch_invalidation = nullptr;
     }
 
     if (tech_pvt->pVecMarksInInventory) {
@@ -932,10 +1231,22 @@ extern "C" {
   switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
     CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
     if (switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
+      audio_fork::AudioEpochInvalidation* ledger =
+          audio_epoch_invalidation(tech_pvt);
+      switch_frame_t* committedFrame =
+          switch_core_media_bug_get_write_replace_frame(bug);
+      if (ledger) {
+        ledger->begin_write_frame();
+      }
 
       // if flag was set to clear the buffer, do so and clear the flag
       if (tech_pvt->clear_bidirectional_audio_buffer) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "(%u) dub_speech_frame - clearing buffer\n", tech_pvt->id); 
+        audio_fork::WaveformEndpointDetector* detector =
+            waveform_detector(tech_pvt);
+        if (detector) {
+          detector->buffer_cleared(cBuffer->size());
+        }
         cBuffer->clear();
         tech_pvt->clear_bidirectional_audio_buffer = false;
 
@@ -962,8 +1273,9 @@ extern "C" {
         }
       }
       else {
-        switch_frame_t* rframe = switch_core_media_bug_get_write_replace_frame(bug);
+        switch_frame_t* rframe = committedFrame;
         int16_t *fp = reinterpret_cast<int16_t*>(rframe->data);
+        std::vector<int16_t> baseFrame(fp, fp + rframe->samples);
 
         rframe->channels = 1;
         rframe->datalen = rframe->samples * sizeof(int16_t);
@@ -976,6 +1288,7 @@ extern "C" {
         //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "(%u) dub_speech_frame - samples to copy %u\n", tech_pvt->id, samplesToCopy); 
 
         bool hasMarkers = false;
+        size_t detectorRealSamples = 0;
         std::deque<std::string>* pVecInventory = nullptr;
         std::deque<std::string>* pVecInUse = nullptr;
         std::deque<std::string>* pVecCleared = nullptr;
@@ -987,6 +1300,11 @@ extern "C" {
         }
 
         if (hasMarkers) {
+          audio_fork::WaveformEndpointDetector* detector =
+              waveform_detector(tech_pvt);
+          if (detector && detector->enabled()) {
+            detector->suppress();
+          }
           /* discard markers and send notifications */
           auto bufferIter = cBuffer->begin();
           auto dataIter = data;
@@ -1024,6 +1342,8 @@ extern "C" {
 
           if (validSamplesCopied > 0) {
             vector_add(fp, data, validSamplesCopied);
+            detectorRealSamples =
+                static_cast<size_t>(validSamplesCopied);
           }
         }
         else {
@@ -1032,6 +1352,7 @@ extern "C" {
 
           if (samplesToCopy > 0) {
             vector_add(fp, data, rframe->samples);
+            detectorRealSamples = static_cast<size_t>(samplesToCopy);
           } else if (pVecInventory && pVecInventory->size()) {
             // no bidirectional audio to dub but still have some mark in inventory, send them now
             auto name = pVecInventory->front();
@@ -1044,7 +1365,25 @@ extern "C" {
         }
         vector_normalize(fp, rframe->samples);
 
+        audio_fork::WaveformEndpointDetector* detector =
+            waveform_detector(tech_pvt);
+        if (detector) {
+          const std::vector<std::string> events = detector->consume(
+              baseFrame.data(), fp, rframe->samples, detectorRealSamples);
+          drachtio::AudioPipe *pAudioPipe =
+              static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
+          if (pAudioPipe) {
+            for (const std::string& event : events) {
+              pAudioPipe->bufferForSending(event.c_str());
+            }
+          }
+        }
         switch_core_media_bug_set_write_replace_frame(bug, rframe);
+      }
+      if (ledger && committedFrame && tech_pvt->sampling == 8000) {
+        ledger->end_write_frame(
+            ledger->write_frame_boundary_end_phone_sample_8k() +
+            committedFrame->samples);
       }
       switch_mutex_unlock(tech_pvt->mutex);
     }
@@ -1064,6 +1403,11 @@ extern "C" {
 
     if (switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
       if (cBuffer != nullptr) {
+        audio_fork::WaveformEndpointDetector* detector =
+            waveform_detector(tech_pvt);
+        if (detector) {
+          detector->buffer_cleared(cBuffer->size());
+        }
         cBuffer->clear();
       }
       switch_mutex_unlock(tech_pvt->mutex);
@@ -1072,4 +1416,3 @@ extern "C" {
   }
 
 }
-
