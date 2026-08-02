@@ -267,6 +267,12 @@ namespace {
         switch_mutex_lock(tech_pvt->input_mutex) != SWITCH_STATUS_SUCCESS) {
       return SWITCH_STATUS_FALSE;
     }
+    audio_fork::AudioEpochInvalidation* ledger =
+        audio_epoch_invalidation(tech_pvt);
+    if (ledger && !ledger->binary_ingress_allowed()) {
+      switch_mutex_unlock(tech_pvt->input_mutex);
+      return SWITCH_STATUS_FALSE;
+    }
     bool hasOddByte = tech_pvt->has_set_aside_byte;
     std::vector<int16_t> decoded = audio_fork::decode_pcm16_fragment(
         reinterpret_cast<const uint8_t*>(message), dataLength,

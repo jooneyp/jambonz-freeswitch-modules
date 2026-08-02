@@ -75,6 +75,7 @@ class AudioEpochInvalidation {
   bool begin(const AudioEpochToken& token);
   bool end(const AudioEpochToken& token);
   bool binary_audio_allowed() const;
+  bool binary_ingress_allowed() const;
   AudioEpochToken current_token() const;
 
   void begin_write_frame();
@@ -95,8 +96,11 @@ class AudioEpochInvalidation {
   uint64_t call_epoch_;
   bool has_last_response_epoch_;
   uint64_t last_response_epoch_;
+  bool protocol_active_;
   bool has_current_token_;
   AudioEpochToken current_token_;
+  bool has_sealed_token_;
+  AudioEpochToken sealed_token_;
   bool write_frame_active_;
   uint64_t write_frame_boundary_end_phone_sample_8k_;
   bool receipt_pending_;
