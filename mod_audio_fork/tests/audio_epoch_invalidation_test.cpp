@@ -1,7 +1,9 @@
 #include "../waveform_endpoint.h"
 
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 namespace {
@@ -73,6 +75,69 @@ void invalidation_clears_all_module_owned_media_state() {
   CHECK(media.resampler_reset);
 }
 
+void ended_token_remains_invalidation_authority_until_replaced() {
+  AudioEpochInvalidation invalidation;
+  AudioEpochMediaState media = media_state();
+  CHECK(invalidation.begin(token()));
+  invalidation.end_write_frame(960);
+  CHECK(invalidation.end(token()));
+  CHECK(!invalidation.binary_audio_allowed());
+
+  const AudioEpochReceipt receipt = invalidation.invalidate(token(), &media);
+  CHECK(receipt.result == "applied");
+  CHECK(receipt.token == token());
+  CHECK(receipt.prebuffer_sample_rate_hz == 16000);
+  CHECK(receipt.playout_sample_rate_hz == 8000);
+  CHECK(receipt.write_frame_boundary_end_phone_sample_8k == 960);
+  CHECK(media.prebuffer_samples == 0);
+  CHECK(media.playout_samples_8k == 0);
+  CHECK(!media.has_set_aside_byte);
+  CHECK(media.resampler_reset);
+}
+
+void newer_begin_replaces_sealed_invalidation_authority() {
+  AudioEpochInvalidation invalidation;
+  AudioEpochMediaState media = media_state();
+  CHECK(invalidation.begin(token()));
+  CHECK(invalidation.end(token()));
+  CHECK(invalidation.begin(token(12)));
+  CHECK(invalidation.invalidate(token(), &media).result == "stale");
+  CHECK(media.prebuffer_samples == 160);
+  CHECK(media.playout_samples_8k == 320);
+}
+
+void binary_ingress_preserves_legacy_but_gates_active_protocol() {
+  AudioEpochInvalidation invalidation;
+  CHECK(invalidation.binary_ingress_allowed());
+  CHECK(invalidation.begin(token()));
+  CHECK(invalidation.binary_ingress_allowed());
+  CHECK(invalidation.end(token()));
+  CHECK(!invalidation.binary_ingress_allowed());
+  CHECK(invalidation.begin(token(12)));
+  CHECK(invalidation.binary_ingress_allowed());
+  AudioEpochMediaState media = media_state();
+  CHECK(invalidation.invalidate(token(12), &media).result == "applied");
+  CHECK(!invalidation.binary_ingress_allowed());
+  invalidation.receipt_queued();
+  CHECK(!invalidation.binary_ingress_allowed());
+}
+
+void real_binary_ingress_consults_the_epoch_gate() {
+  std::ifstream source("lws_glue.cpp");
+  CHECK(source.good());
+  const std::string contents((std::istreambuf_iterator<char>(source)),
+                             std::istreambuf_iterator<char>());
+  const size_t process_start = contents.find("processIncomingBinary(");
+  CHECK(process_start != std::string::npos);
+  const size_t process_end = contents.find("void processIncomingMessage(",
+                                           process_start);
+  CHECK(process_end != std::string::npos);
+  const std::string process = contents.substr(process_start,
+                                               process_end - process_start);
+  CHECK(process.find("ledger->binary_ingress_allowed()") !=
+        std::string::npos);
+}
+
 void stale_and_duplicate_tokens_are_bounded_and_inert() {
   AudioEpochInvalidation invalidation;
   AudioEpochMediaState media = media_state();
@@ -115,6 +180,10 @@ int main() {
   mandatory_begin_opens_independent_ledger();
   invalidate_works_without_waveform_measurement();
   invalidation_clears_all_module_owned_media_state();
+  ended_token_remains_invalidation_authority_until_replaced();
+  newer_begin_replaces_sealed_invalidation_authority();
+  binary_ingress_preserves_legacy_but_gates_active_protocol();
+  real_binary_ingress_consults_the_epoch_gate();
   stale_and_duplicate_tokens_are_bounded_and_inert();
   receipt_waits_for_the_critical_section_and_preserves_order();
   if (failures != 0) {

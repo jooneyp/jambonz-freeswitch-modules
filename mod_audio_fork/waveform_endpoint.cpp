@@ -152,8 +152,11 @@ AudioEpochInvalidation::AudioEpochInvalidation()
       call_epoch_(0),
       has_last_response_epoch_(false),
       last_response_epoch_(0),
+      protocol_active_(false),
       has_current_token_(false),
       current_token_{0, 0},
+      has_sealed_token_(false),
+      sealed_token_{0, 0},
       write_frame_active_(false),
       write_frame_boundary_end_phone_sample_8k_(0),
       receipt_pending_(false),
@@ -177,6 +180,8 @@ bool AudioEpochInvalidation::begin(const AudioEpochToken& token) {
   call_epoch_ = token.call_epoch;
   has_last_response_epoch_ = true;
   last_response_epoch_ = token.response_epoch;
+  protocol_active_ = true;
+  has_sealed_token_ = false;
   current_token_ = token;
   has_current_token_ = true;
   return true;
@@ -186,12 +191,18 @@ bool AudioEpochInvalidation::end(const AudioEpochToken& token) {
   if (!has_current_token_ || current_token_ != token || receipt_pending_) {
     return false;
   }
+  sealed_token_ = current_token_;
+  has_sealed_token_ = true;
   has_current_token_ = false;
   return true;
 }
 
 bool AudioEpochInvalidation::binary_audio_allowed() const {
   return has_current_token_ && !receipt_pending_;
+}
+
+bool AudioEpochInvalidation::binary_ingress_allowed() const {
+  return !protocol_active_ || binary_audio_allowed();
 }
 
 AudioEpochToken AudioEpochInvalidation::current_token() const {
@@ -211,7 +222,8 @@ void AudioEpochInvalidation::end_write_frame(
 
 bool AudioEpochInvalidation::can_invalidate(
     const AudioEpochToken& token) const {
-  return has_current_token_ && current_token_ == token &&
+  return ((has_current_token_ && current_token_ == token) ||
+          (has_sealed_token_ && sealed_token_ == token)) &&
          !receipt_pending_ && !write_frame_active_;
 }
 
@@ -263,6 +275,7 @@ AudioEpochReceipt AudioEpochInvalidation::invalidate(
   media->resampler_reset = true;
   media->waveform_suppressed = true;
   has_current_token_ = false;
+  has_sealed_token_ = false;
   receipt_pending_ = true;
   has_last_receipt_ = true;
   last_receipt_ = receipt;
