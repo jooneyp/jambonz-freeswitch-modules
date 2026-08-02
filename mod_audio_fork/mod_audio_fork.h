@@ -35,6 +35,7 @@ typedef void (*responseHandler_t)(switch_core_session_t* session, const char* ev
 
 struct private_data {
 	switch_mutex_t *mutex;
+	switch_mutex_t *input_mutex;
 	char sessionId[MAX_SESSION_ID];
   char bugname[MAX_BUG_LEN+1];
   SpeexResamplerState *resampler;
@@ -74,6 +75,8 @@ struct private_data {
   // Optional PSTN final-frame waveform detector. Kept opaque so the C module
   // ABI does not expose C++ types.
   void *waveform_endpoint_detector;
+  // Bounded module-local generation ledger, independent of waveform analysis.
+  void *audio_epoch_invalidation;
 };
 
 typedef struct private_data private_t;

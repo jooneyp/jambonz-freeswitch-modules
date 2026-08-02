@@ -138,6 +138,150 @@ size_t resampler_input_count(size_t buffered_samples,
   return (buffered_samples / downsample_factor) * downsample_factor;
 }
 
+bool operator==(const AudioEpochToken& left, const AudioEpochToken& right) {
+  return left.call_epoch == right.call_epoch &&
+         left.response_epoch == right.response_epoch;
+}
+
+bool operator!=(const AudioEpochToken& left, const AudioEpochToken& right) {
+  return !(left == right);
+}
+
+AudioEpochInvalidation::AudioEpochInvalidation()
+    : has_call_epoch_(false),
+      call_epoch_(0),
+      has_last_response_epoch_(false),
+      last_response_epoch_(0),
+      has_current_token_(false),
+      current_token_{0, 0},
+      write_frame_active_(false),
+      write_frame_boundary_end_phone_sample_8k_(0),
+      receipt_pending_(false),
+      has_last_receipt_(false),
+      last_receipt_{} {}
+
+bool AudioEpochInvalidation::begin(const AudioEpochToken& token) {
+  if (token.call_epoch == 0 || token.response_epoch == 0 ||
+      receipt_pending_) {
+    return false;
+  }
+  if (has_current_token_) {
+    return current_token_ == token;
+  }
+  if ((has_call_epoch_ && token.call_epoch != call_epoch_) ||
+      (has_last_response_epoch_ &&
+       token.response_epoch <= last_response_epoch_)) {
+    return false;
+  }
+  has_call_epoch_ = true;
+  call_epoch_ = token.call_epoch;
+  has_last_response_epoch_ = true;
+  last_response_epoch_ = token.response_epoch;
+  current_token_ = token;
+  has_current_token_ = true;
+  return true;
+}
+
+bool AudioEpochInvalidation::end(const AudioEpochToken& token) {
+  if (!has_current_token_ || current_token_ != token || receipt_pending_) {
+    return false;
+  }
+  has_current_token_ = false;
+  return true;
+}
+
+bool AudioEpochInvalidation::binary_audio_allowed() const {
+  return has_current_token_ && !receipt_pending_;
+}
+
+AudioEpochToken AudioEpochInvalidation::current_token() const {
+  return current_token_;
+}
+
+void AudioEpochInvalidation::begin_write_frame() {
+  write_frame_active_ = true;
+}
+
+void AudioEpochInvalidation::end_write_frame(
+    uint64_t boundary_end_phone_sample_8k) {
+  write_frame_active_ = false;
+  write_frame_boundary_end_phone_sample_8k_ =
+      boundary_end_phone_sample_8k;
+}
+
+bool AudioEpochInvalidation::can_invalidate(
+    const AudioEpochToken& token) const {
+  return has_current_token_ && current_token_ == token &&
+         !receipt_pending_ && !write_frame_active_;
+}
+
+AudioEpochReceipt AudioEpochInvalidation::stale_receipt(
+    const AudioEpochToken& token, const AudioEpochMediaState& media) const {
+  AudioEpochReceipt receipt;
+  receipt.token = token;
+  receipt.result = "stale";
+  receipt.dropped_prebuffer_samples = 0;
+  receipt.prebuffer_sample_rate_hz = media.prebuffer_sample_rate_hz;
+  receipt.dropped_playout_samples_8k = 0;
+  receipt.playout_sample_rate_hz = 8000;
+  receipt.phone_sample_rate_hz = 8000;
+  receipt.write_frame_boundary_end_phone_sample_8k =
+      write_frame_boundary_end_phone_sample_8k_;
+  return receipt;
+}
+
+AudioEpochReceipt AudioEpochInvalidation::invalidate(
+    const AudioEpochToken& token, AudioEpochMediaState* media) {
+  if (!media) {
+    AudioEpochMediaState empty{};
+    return stale_receipt(token, empty);
+  }
+  if (has_last_receipt_ && token == last_receipt_.token) {
+    AudioEpochReceipt receipt = last_receipt_;
+    receipt.result = "duplicate";
+    return receipt;
+  }
+  if (!can_invalidate(token)) {
+    return stale_receipt(token, *media);
+  }
+
+  AudioEpochReceipt receipt;
+  receipt.token = token;
+  receipt.result = "applied";
+  receipt.dropped_prebuffer_samples = media->prebuffer_samples;
+  receipt.prebuffer_sample_rate_hz = media->prebuffer_sample_rate_hz;
+  receipt.dropped_playout_samples_8k = media->playout_samples_8k;
+  receipt.playout_sample_rate_hz = 8000;
+  receipt.phone_sample_rate_hz = 8000;
+  receipt.write_frame_boundary_end_phone_sample_8k =
+      write_frame_boundary_end_phone_sample_8k_;
+
+  media->prebuffer_samples = 0;
+  media->playout_samples_8k = 0;
+  media->has_set_aside_byte = false;
+  media->resampler_has_memory = false;
+  media->resampler_reset = true;
+  media->waveform_suppressed = true;
+  has_current_token_ = false;
+  receipt_pending_ = true;
+  has_last_receipt_ = true;
+  last_receipt_ = receipt;
+  return receipt;
+}
+
+bool AudioEpochInvalidation::receipt_available() const {
+  return receipt_pending_;
+}
+
+void AudioEpochInvalidation::receipt_queued() {
+  receipt_pending_ = false;
+}
+
+uint64_t AudioEpochInvalidation::write_frame_boundary_end_phone_sample_8k()
+    const {
+  return write_frame_boundary_end_phone_sample_8k_;
+}
+
 struct WaveformEndpointDetector::Impl {
   enum class BoundaryType {
     kBegin,

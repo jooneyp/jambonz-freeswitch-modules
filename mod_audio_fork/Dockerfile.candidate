@@ -39,6 +39,10 @@ RUN set -eu; \
       -o /tmp/waveform_endpoint_test; \
     /tmp/waveform_endpoint_test > /out/waveform_endpoint_test.txt; \
     g++ -std=c++11 -Wall -Wextra -Werror \
+      tests/audio_epoch_invalidation_test.cpp waveform_endpoint.cpp \
+      -o /tmp/audio_epoch_invalidation_test; \
+    /tmp/audio_epoch_invalidation_test > /out/audio_epoch_invalidation_test.txt; \
+    g++ -std=c++11 -Wall -Wextra -Werror \
       tests/resampler_boundary_test.cpp waveform_endpoint.cpp \
       -lspeexdsp -o /tmp/resampler_boundary_test; \
     /tmp/resampler_boundary_test > /out/resampler_boundary_test.txt; \
