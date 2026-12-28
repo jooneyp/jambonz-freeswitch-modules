@@ -454,8 +454,11 @@ namespace {
             if (tech_pvt->bidirectional_audio_resampler) {
               speex_resampler_reset_mem(tech_pvt->bidirectional_audio_resampler);
             }
+            // The detector counts samples from the playout buffer on; the
+            // prebuffer and resampler memory were never in its ledger.
             if (waveform_detector(tech_pvt)) {
-              waveform_detector(tech_pvt)->suppress();
+              waveform_detector(tech_pvt)->buffer_cleared(
+                  receipt.dropped_playout_samples_8k);
             }
           }
           receiptJson = audio_epoch_receipt_json(receipt);
@@ -1345,6 +1348,12 @@ extern "C" {
 
           // Adjust the number of samples copied to the output frame
           int validSamplesCopied = std::distance(data, dataIter);
+          const int discardedSamples = samplesToCopy - validSamplesCopied;
+          // Markers entered the ledger with the playout insert but are never
+          // played, so they leave it here.
+          if (detector && discardedSamples > 0) {
+            detector->buffer_cleared(static_cast<size_t>(discardedSamples));
+          }
 
           if (validSamplesCopied > 0) {
             vector_add(fp, data, validSamplesCopied);
