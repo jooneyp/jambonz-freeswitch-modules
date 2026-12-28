@@ -33,6 +33,16 @@ struct playout {
 
 typedef void (*responseHandler_t)(switch_core_session_t* session, const char* eventName, char* json);
 
+/*
+ * Lifetime. This struct and its two mutexes belong to the session pool, so they
+ * outlive every callback that located the session. Everything else they point
+ * to is released once, by fork_session_cleanup, with input_mutex and mutex both
+ * held (taken in that order):
+ *  - a WebSocket event runs with input_mutex held, and only if pAudioPipe is
+ *    still the pipe that raised it;
+ *  - the media thread and the API commands hold mutex.
+ * After the release the pointers are NULL.
+ */
 struct private_data {
 	switch_mutex_t *mutex;
 	switch_mutex_t *input_mutex;
@@ -40,7 +50,7 @@ struct private_data {
   char bugname[MAX_BUG_LEN+1];
   SpeexResamplerState *resampler;
   responseHandler_t responseHandler;
-  void *pAudioPipe;
+  void *pAudioPipe; // std::shared_ptr<drachtio::AudioPipe>*
   int ws_state;
   char host[MAX_WS_URL_LEN];
   unsigned int port;

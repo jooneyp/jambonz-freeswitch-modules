@@ -5,6 +5,7 @@
 #include <mutex>
 #include <thread>
 #include <list>
+#include <memory>
 #include <algorithm>
 #include <functional>
 #include <cassert>
@@ -52,6 +53,40 @@ namespace {
       private_t* tech_pvt) {
     return static_cast<audio_fork::AudioEpochInvalidation*>(
         tech_pvt->audio_epoch_invalidation);
+  }
+
+  class ScopedLock {
+   public:
+    explicit ScopedLock(switch_mutex_t* mutex) : mutex_(mutex) {
+      switch_mutex_lock(mutex_);
+    }
+    ~ScopedLock() { switch_mutex_unlock(mutex_); }
+    ScopedLock(const ScopedLock&) = delete;
+    ScopedLock& operator=(const ScopedLock&) = delete;
+
+   private:
+    switch_mutex_t* mutex_;
+  };
+
+  typedef std::shared_ptr<drachtio::AudioPipe> AudioPipePtr;
+
+  // Call with mutex or input_mutex held.
+  static drachtio::AudioPipe* audio_pipe(private_t* tech_pvt) {
+    return tech_pvt->pAudioPipe
+        ? static_cast<AudioPipePtr*>(tech_pvt->pAudioPipe)->get() : nullptr;
+  }
+
+  // Call with input_mutex and mutex held.
+  static AudioPipePtr detach_audio_pipe(private_t* tech_pvt) {
+    AudioPipePtr pipe;
+    if (tech_pvt->pAudioPipe) {
+      AudioPipePtr* reference =
+          static_cast<AudioPipePtr*>(tech_pvt->pAudioPipe);
+      pipe.swap(*reference);
+      delete reference;
+      tech_pvt->pAudioPipe = nullptr;
+    }
+    return pipe;
   }
 
   static bool parse_uint64_field(cJSON* json, const char* name,
@@ -467,8 +502,7 @@ namespace {
           queueReceipt = true;
         }
         if (queueReceipt) {
-          drachtio::AudioPipe* pAudioPipe =
-              static_cast<drachtio::AudioPipe*>(tech_pvt->pAudioPipe);
+          drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
           if (pAudioPipe) {
             pAudioPipe->bufferForSending(receiptJson.c_str());
             if (ledger->receipt_available()) {
@@ -670,52 +704,50 @@ namespace {
     }
   }
 
-  static void eventCallback(const char* sessionId, const char* bugname, drachtio::AudioPipe::NotifyEvent_t event, const char* message, const char* binary, size_t len) {
+  // The far end is gone: stop measuring and let go of the pipe.
+  static void connection_lost(private_t* tech_pvt) {
+    ScopedLock media(tech_pvt->mutex);
+    if (waveform_detector(tech_pvt)) {
+      waveform_detector(tech_pvt)->disconnect();
+    }
+    detach_audio_pipe(tech_pvt);
+  }
+
+  static void eventCallback(const drachtio::AudioPipe* pipe, const char* sessionId, const char* bugname, drachtio::AudioPipe::NotifyEvent_t event, const char* message, const char* binary, size_t len) {
     switch_core_session_t* session = switch_core_session_locate(sessionId);
     if (session) {
       switch_channel_t *channel = switch_core_session_get_channel(session);
       switch_media_bug_t *bug = (switch_media_bug_t*) switch_channel_get_private(channel, bugname);
       if (bug) {
         private_t* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
-        if (tech_pvt) {
+        ScopedLock input(tech_pvt->input_mutex);
+        if (audio_pipe(tech_pvt) == pipe) {
           switch (event) {
             case drachtio::AudioPipe::CONNECT_SUCCESS:
               switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "connection successful\n");
               tech_pvt->responseHandler(session, EVENT_CONNECT_SUCCESS, NULL);
               if (strlen(tech_pvt->initialMetadata) > 0) {
                 switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "sending initial metadata %s\n", tech_pvt->initialMetadata);
-                drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
+                drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
                 pAudioPipe->bufferForSending(tech_pvt->initialMetadata);
               }
             break;
             case drachtio::AudioPipe::CONNECT_FAIL:
             {
-              // first thing: we can no longer access the AudioPipe
-              if (waveform_detector(tech_pvt)) {
-                waveform_detector(tech_pvt)->disconnect();
-              }
+              connection_lost(tech_pvt);
               std::stringstream json;
               json << "{\"reason\":\"" << message << "\"}";
-              tech_pvt->pAudioPipe = nullptr;
               tech_pvt->responseHandler(session, EVENT_CONNECT_FAIL, (char *) json.str().c_str());
               switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE, "connection failed: %s\n", message);
             }
             break;
             case drachtio::AudioPipe::CONNECTION_DROPPED:
-              // first thing: we can no longer access the AudioPipe
-              if (waveform_detector(tech_pvt)) {
-                waveform_detector(tech_pvt)->disconnect();
-              }
-              tech_pvt->pAudioPipe = nullptr;
+              connection_lost(tech_pvt);
               tech_pvt->responseHandler(session, EVENT_DISCONNECT, NULL);
               switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE, "connection dropped from far end\n");
             break;
             case drachtio::AudioPipe::CONNECTION_CLOSED_GRACEFULLY:
-              // first thing: we can no longer access the AudioPipe
-              if (waveform_detector(tech_pvt)) {
-                waveform_detector(tech_pvt)->disconnect();
-              }
-              tech_pvt->pAudioPipe = nullptr;
+              connection_lost(tech_pvt);
               switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "connection closed gracefully\n");
             break;
             case drachtio::AudioPipe::MESSAGE:
@@ -788,14 +820,9 @@ namespace {
     
     size_t buflen = LWS_PRE + (FRAME_SIZE_8000 * desiredSampling / 8000 * channels * 1000 / RTP_PACKETIZATION_PERIOD * nAudioBufferSecs);
 
-    drachtio::AudioPipe* ap = new drachtio::AudioPipe(tech_pvt->sessionId, host, port, path, sslFlags, 
-      buflen, read_impl.decoded_bytes_per_packet, username, password, bugname, bidirectional_audio_stream_enable, eventCallback);
-    if (!ap) {
-      switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error allocating AudioPipe\n");
-      return SWITCH_STATUS_FALSE;
-    }
-
-    tech_pvt->pAudioPipe = static_cast<void *>(ap);
+    tech_pvt->pAudioPipe = static_cast<void *>(new AudioPipePtr(
+      std::make_shared<drachtio::AudioPipe>(tech_pvt->sessionId, host, port, path, sslFlags,
+        buflen, read_impl.decoded_bytes_per_packet, username, password, bugname, bidirectional_audio_stream_enable, eventCallback)));
 
     switch_mutex_init(&tech_pvt->input_mutex, SWITCH_MUTEX_NESTED,
         switch_core_session_get_pool(session));
@@ -829,6 +856,7 @@ namespace {
   }
 
   void destroy_tech_pvt(private_t* tech_pvt) {
+    detach_audio_pipe(tech_pvt);
     switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "%s (%u) destroy_tech_pvt\n", tech_pvt->sessionId, tech_pvt->id);
     if (tech_pvt->resampler) {
       speex_resampler_destroy(tech_pvt->resampler);
@@ -837,14 +865,6 @@ namespace {
     if (tech_pvt->bidirectional_audio_resampler) {
       speex_resampler_destroy(tech_pvt->bidirectional_audio_resampler);
       tech_pvt->bidirectional_audio_resampler = nullptr;
-    }
-    if (tech_pvt->mutex) {
-      switch_mutex_destroy(tech_pvt->mutex);
-      tech_pvt->mutex = nullptr;
-    }
-    if (tech_pvt->input_mutex) {
-      switch_mutex_destroy(tech_pvt->input_mutex);
-      tech_pvt->input_mutex = nullptr;
     }
     if (tech_pvt->streamingPlayoutBuffer) {
       CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
@@ -876,7 +896,7 @@ namespace {
   }
 
   static void send_mark_event(private_t* tech_pvt, const char* name, int cleared = false) {
-    drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
+    drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
     std::ostringstream json;
     json << "{\"type\": \"mark\", \"data\": {\"name\":\"" << name << "\", ";
     if (cleared) json << "\"event\": \"cleared\"}}";
@@ -1042,7 +1062,9 @@ extern "C" {
 
    switch_status_t fork_session_connect(void **ppUserData) {
     private_t *tech_pvt = static_cast<private_t *>(*ppUserData);
-    drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe*>(tech_pvt->pAudioPipe);
+    ScopedLock media(tech_pvt->mutex);
+    drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
+    if (!pAudioPipe) return SWITCH_STATUS_FALSE;
     pAudioPipe->connect();
     return SWITCH_STATUS_SUCCESS;
   }
@@ -1055,28 +1077,37 @@ extern "C" {
       return SWITCH_STATUS_FALSE;
     }
     private_t* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
+    if (!tech_pvt) return SWITCH_STATUS_FALSE;
     uint32_t id = tech_pvt->id;
 
     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "(%u) fork_session_cleanup\n", id);
 
-    if (!tech_pvt) return SWITCH_STATUS_FALSE;
-    drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
-      
-    switch_mutex_lock(tech_pvt->mutex);
-
-    // get the bug again, now that we are under lock
+    // A stop command and the hangup can both get here; whoever takes the bug off
+    // the channel cleans up.
     {
-      switch_media_bug_t *bug = (switch_media_bug_t*) switch_channel_get_private(channel, bugname);
-      if (bug) {
-        switch_channel_set_private(channel, bugname, NULL);
-        if (!channelIsClosing) {
-          switch_core_media_bug_remove(session, &bug);
-        }
-      }
+      ScopedLock media(tech_pvt->mutex);
+      if (switch_channel_get_private(channel, bugname) != bug) return SWITCH_STATUS_FALSE;
+      switch_channel_set_private(channel, bugname, NULL);
+    }
+
+    // Removing the bug waits for bug_rwlock, which a hangup holds while it calls
+    // in here, so none of our locks may be held.
+    if (!channelIsClosing) {
+      switch_core_media_bug_remove(session, &bug);
+    }
+
+    AudioPipePtr pAudioPipe;
+    struct playout* playout;
+    {
+      ScopedLock input(tech_pvt->input_mutex);
+      ScopedLock media(tech_pvt->mutex);
+      pAudioPipe = detach_audio_pipe(tech_pvt);
+      playout = tech_pvt->playout;
+      tech_pvt->playout = nullptr;
+      destroy_tech_pvt(tech_pvt);
     }
 
     // delete any temp files
-    struct playout* playout = tech_pvt->playout;
     while (playout) {
       std::remove(playout->file);
       free(playout->file);
@@ -1088,7 +1119,6 @@ extern "C" {
     if (pAudioPipe && text) pAudioPipe->bufferForSending(text);
     if (pAudioPipe) pAudioPipe->close();
 
-    destroy_tech_pvt(tech_pvt);
     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "(%u) fork_session_cleanup: connection closed\n", id);
     return SWITCH_STATUS_SUCCESS;
   }
@@ -1103,7 +1133,8 @@ extern "C" {
     private_t* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
   
     if (!tech_pvt) return SWITCH_STATUS_FALSE;
-    drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
+    ScopedLock media(tech_pvt->mutex);
+    drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
     if (pAudioPipe && text) pAudioPipe->bufferForSending(text);
 
     return SWITCH_STATUS_SUCCESS;
@@ -1136,9 +1167,10 @@ extern "C" {
   
     if (!tech_pvt) return SWITCH_STATUS_FALSE;
 
+    ScopedLock media(tech_pvt->mutex);
     tech_pvt->graceful_shutdown = 1;
 
-    drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
+    drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
     if (pAudioPipe) pAudioPipe->do_graceful_shutdown();
 
     return SWITCH_STATUS_SUCCESS;
@@ -1157,7 +1189,7 @@ extern "C" {
         switch_mutex_unlock(tech_pvt->mutex);
         return SWITCH_TRUE;
       }
-      drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
+      drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
       if (pAudioPipe->getLwsState() != drachtio::AudioPipe::LWS_CLIENT_CONNECTED) {
         switch_mutex_unlock(tech_pvt->mutex);
         return SWITCH_TRUE;
@@ -1238,8 +1270,12 @@ extern "C" {
   }
 
   switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
-    CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
     if (switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
+      CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
+      if (!cBuffer) {
+        switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_TRUE;
+      }
       audio_fork::AudioEpochInvalidation* ledger =
           audio_epoch_invalidation(tech_pvt);
       switch_frame_t* committedFrame =
@@ -1385,8 +1421,7 @@ extern "C" {
         if (detector) {
           const std::vector<std::string> events = detector->consume(
               baseFrame.data(), fp, rframe->samples, detectorRealSamples);
-          drachtio::AudioPipe *pAudioPipe =
-              static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
+          drachtio::AudioPipe *pAudioPipe = audio_pipe(tech_pvt);
           if (pAudioPipe) {
             for (const std::string& event : events) {
               pAudioPipe->bufferForSending(event.c_str());
@@ -1414,9 +1449,8 @@ extern "C" {
     }
     private_t* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
 
-    CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
-
     if (switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
+      CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
       if (cBuffer != nullptr) {
         audio_fork::WaveformEndpointDetector* detector =
             waveform_detector(tech_pvt);

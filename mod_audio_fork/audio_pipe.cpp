@@ -83,12 +83,12 @@ int AudioPipe::lws_callback(struct lws *wsi,
       break;
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
       {
-        AudioPipe* ap = findAndRemovePendingConnect(wsi);
+        std::shared_ptr<AudioPipe> ap = findAndRemovePendingConnect(wsi);
         int rc = lws_http_client_http_response(wsi);
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,"AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_CONNECTION_ERROR: %s, response status %d\n", in ? (char *)in : "(null)", rc); 
         if (ap) {
           ap->m_state = LWS_CLIENT_FAILED;
-          ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECT_FAIL, (char *) in, NULL, len);
+          ap->m_callback(ap.get(), ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECT_FAIL, (char *) in, NULL, len);
         }
         else {
           switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,"AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_CONNECTION_ERROR unable to find wsi %p..\n", wsi); 
@@ -98,12 +98,13 @@ int AudioPipe::lws_callback(struct lws *wsi,
 
     case LWS_CALLBACK_CLIENT_ESTABLISHED:
       {
-        AudioPipe* ap = findAndRemovePendingConnect(wsi);
+        std::shared_ptr<AudioPipe> ap = findAndRemovePendingConnect(wsi);
         if (ap) {
-          *ppAp = ap;
+          *ppAp = ap.get();
+          ap->m_socket_ref = ap;
           ap->m_vhd = vhd;
           ap->m_state = LWS_CLIENT_CONNECTED;
-          ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECT_SUCCESS, NULL, NULL, len);
+          ap->m_callback(ap.get(), ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECT_SUCCESS, NULL, NULL, len);
         }
         else {
           switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,"AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_ESTABLISHED %s unable to find wsi %p..\n", ap->m_uuid.c_str(), wsi); 
@@ -117,22 +118,19 @@ int AudioPipe::lws_callback(struct lws *wsi,
           switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,"AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_CLOSED %s unable to find wsi %p..\n", ap->m_uuid.c_str(), wsi); 
           return 0;
         }
-        if (ap->m_state == LWS_CLIENT_DISCONNECTING) {
+        const LwsState_t closedFrom = ap->m_state.exchange(LWS_CLIENT_DISCONNECTED);
+        if (closedFrom == LWS_CLIENT_DISCONNECTING) {
           // closed by us
-          ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECTION_CLOSED_GRACEFULLY, NULL, NULL, len);
+          ap->m_callback(ap, ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECTION_CLOSED_GRACEFULLY, NULL, NULL, len);
         }
-        else if (ap->m_state == LWS_CLIENT_CONNECTED) {
+        else if (closedFrom == LWS_CLIENT_CONNECTED) {
           // closed by far end
           switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,"%s socket closed by far end\n", ap->m_uuid.c_str());
-          ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECTION_DROPPED, NULL, NULL, len);
+          ap->m_callback(ap, ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::CONNECTION_DROPPED, NULL, NULL, len);
         }
-        ap->m_state = LWS_CLIENT_DISCONNECTED;
-
-        //NB: after receiving any of the events above, any holder of a 
-        //pointer or reference to this object must treat is as no longer valid
 
         *ppAp = NULL;
-        delete ap;
+        ap->m_socket_ref.reset();
       }
       break;
 
@@ -152,7 +150,7 @@ int AudioPipe::lws_callback(struct lws *wsi,
 
         if (lws_frame_is_binary(wsi)) {
           if (len > 0 && ap->is_bidirectional_audio_stream()) {
-            ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::BINARY, NULL, (char *) in, len);
+            ap->m_callback(ap, ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::BINARY, NULL, (char *) in, len);
           } else if (len > 0) {
             switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,"AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_RECEIVE received unexpected binary frame, discarding.\n");
           }
@@ -197,7 +195,7 @@ int AudioPipe::lws_callback(struct lws *wsi,
             if (lws_is_final_fragment(wsi)) {
               if (nullptr != ap->m_recv_buf) {
                 std::string msg((char *)ap->m_recv_buf, ap->m_recv_buf_ptr - ap->m_recv_buf);
-                ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::MESSAGE, msg.c_str(), NULL, len);
+                ap->m_callback(ap, ap->m_uuid.c_str(), ap->m_bugname.c_str(), AudioPipe::MESSAGE, msg.c_str(), NULL, len);
                 if (nullptr != ap->m_recv_buf) free(ap->m_recv_buf);
               }
               ap->m_recv_buf = ap->m_recv_buf_ptr = nullptr;
@@ -292,15 +290,15 @@ std::string AudioPipe::protocolName;
 std::mutex AudioPipe::mutex_connects;
 std::mutex AudioPipe::mutex_disconnects;
 std::mutex AudioPipe::mutex_writes;
-std::list<AudioPipe*> AudioPipe::pendingConnects;
-std::list<AudioPipe*> AudioPipe::pendingDisconnects;
-std::list<AudioPipe*> AudioPipe::pendingWrites;
+std::list<std::shared_ptr<AudioPipe>> AudioPipe::pendingConnects;
+std::list<std::shared_ptr<AudioPipe>> AudioPipe::pendingDisconnects;
+std::list<std::shared_ptr<AudioPipe>> AudioPipe::pendingWrites;
 AudioPipe::log_emit_function AudioPipe::logger;
 std::mutex AudioPipe::mapMutex;
 bool AudioPipe::stopFlag;
 
 void AudioPipe::processPendingConnects(lws_per_vhost_data *vhd) {
-  std::list<AudioPipe*> connects;
+  std::list<std::shared_ptr<AudioPipe>> connects;
   {
     std::lock_guard<std::mutex> guard(mutex_connects);
     for (auto it = pendingConnects.begin(); it != pendingConnects.end(); ++it) {
@@ -311,13 +309,13 @@ void AudioPipe::processPendingConnects(lws_per_vhost_data *vhd) {
     }
   }
   for (auto it = connects.begin(); it != connects.end(); ++it) {
-    AudioPipe* ap = *it;
+    const std::shared_ptr<AudioPipe>& ap = *it;
     ap->connect_client(vhd);   
   }
 }
 
 void AudioPipe::processPendingDisconnects(lws_per_vhost_data *vhd) {
-  std::list<AudioPipe*> disconnects;
+  std::list<std::shared_ptr<AudioPipe>> disconnects;
   {
     std::lock_guard<std::mutex> guard(mutex_disconnects);
     for (auto it = pendingDisconnects.begin(); it != pendingDisconnects.end(); ++it) {
@@ -326,13 +324,13 @@ void AudioPipe::processPendingDisconnects(lws_per_vhost_data *vhd) {
     pendingDisconnects.clear();
   }
   for (auto it = disconnects.begin(); it != disconnects.end(); ++it) {
-    AudioPipe* ap = *it;
+    const std::shared_ptr<AudioPipe>& ap = *it;
     lws_callback_on_writable(ap->m_wsi); 
   }
 }
 
 void AudioPipe::processPendingWrites() {
-  std::list<AudioPipe*> writes;
+  std::list<std::shared_ptr<AudioPipe>> writes;
   {
     std::lock_guard<std::mutex> guard(mutex_writes);
     for (auto it = pendingWrites.begin(); it != pendingWrites.end(); ++it) {
@@ -341,15 +339,15 @@ void AudioPipe::processPendingWrites() {
     pendingWrites.clear();
   }
   for (auto it = writes.begin(); it != writes.end(); ++it) {
-    AudioPipe* ap = *it;
+    const std::shared_ptr<AudioPipe>& ap = *it;
     lws_callback_on_writable(ap->m_wsi);
   }
 }
 
-AudioPipe* AudioPipe::findAndRemovePendingConnect(struct lws *wsi) {
-  AudioPipe* ap = NULL;
+std::shared_ptr<AudioPipe> AudioPipe::findAndRemovePendingConnect(struct lws *wsi) {
+  std::shared_ptr<AudioPipe> ap;
   std::lock_guard<std::mutex> guard(mutex_connects);
-  std::list<AudioPipe* > toRemove;
+  std::list<std::shared_ptr<AudioPipe>> toRemove;
 
   for (auto it = pendingConnects.begin(); it != pendingConnects.end() && !ap; ++it) {
     int state = (*it)->m_state;
@@ -378,12 +376,12 @@ AudioPipe* AudioPipe::findPendingConnect(struct lws *wsi) {
   for (auto it = pendingConnects.begin(); it != pendingConnects.end() && !ap; ++it) {
     int state = (*it)->m_state;
     if ((state == LWS_CLIENT_CONNECTING) &&
-      (*it)->m_wsi == wsi) ap = *it;
+      (*it)->m_wsi == wsi) ap = it->get();
   }
   return ap;
 }
 
-void AudioPipe::addPendingConnect(AudioPipe* ap) {
+void AudioPipe::addPendingConnect(const std::shared_ptr<AudioPipe>& ap) {
   {
     std::lock_guard<std::mutex> guard(mutex_connects);
     pendingConnects.push_back(ap);
@@ -392,8 +390,7 @@ void AudioPipe::addPendingConnect(AudioPipe* ap) {
   }
   lws_cancel_service(context);
 }
-void AudioPipe::addPendingDisconnect(AudioPipe* ap) {
-  ap->m_state = LWS_CLIENT_DISCONNECTING;
+void AudioPipe::addPendingDisconnect(const std::shared_ptr<AudioPipe>& ap) {
   {
     std::lock_guard<std::mutex> guard(mutex_disconnects);
     pendingDisconnects.push_back(ap);
@@ -402,7 +399,7 @@ void AudioPipe::addPendingDisconnect(AudioPipe* ap) {
   }
   lws_cancel_service(ap->m_vhd->context);
 }
-void AudioPipe::addPendingWrite(AudioPipe* ap) {
+void AudioPipe::addPendingWrite(const std::shared_ptr<AudioPipe>& ap) {
   {
     std::lock_guard<std::mutex> guard(mutex_writes);
     pendingWrites.push_back(ap);
@@ -497,7 +494,7 @@ AudioPipe::~AudioPipe() {
 }
 
 void AudioPipe::connect(void) {
-  addPendingConnect(this);
+  addPendingConnect(shared_from_this());
 }
 
 bool AudioPipe::connect_client(struct lws_per_vhost_data *vhd) {
@@ -532,20 +529,21 @@ void AudioPipe::bufferForSending(const char* text) {
     std::lock_guard<std::mutex> lk(m_text_mutex);
     m_metadata_list.emplace_back(text);
   }
-  addPendingWrite(this);
+  addPendingWrite(shared_from_this());
 }
 
 void AudioPipe::unlockAudioBuffer() {
-  if (m_audio_buffer_write_offset > LWS_PRE) addPendingWrite(this);
+  if (m_audio_buffer_write_offset > LWS_PRE) addPendingWrite(shared_from_this());
   m_audio_mutex.unlock();
 }
 
 void AudioPipe::close() {
-  if (m_state != LWS_CLIENT_CONNECTED) return;
-  addPendingDisconnect(this);
+  LwsState_t connected = LWS_CLIENT_CONNECTED;
+  if (!m_state.compare_exchange_strong(connected, LWS_CLIENT_DISCONNECTING)) return;
+  addPendingDisconnect(shared_from_this());
 }
 
 void AudioPipe::do_graceful_shutdown() {
   m_gracefulShutdown = true;
-  addPendingWrite(this);
+  addPendingWrite(shared_from_this());
 }

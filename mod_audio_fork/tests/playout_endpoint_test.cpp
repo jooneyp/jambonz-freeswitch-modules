@@ -2,6 +2,7 @@
 // write-replace frame path. Only the FreeSWITCH core calls and the WebSocket
 // transport are replaced; the definitions below win over libfreeswitch.
 #include "../lws_glue.cpp"
+#include "fake_freeswitch.h"
 
 #include <atomic>
 #include <iostream>
@@ -29,48 +30,12 @@ void AudioPipe::do_graceful_shutdown() {}
 void AudioPipe::close() {}
 }  // namespace drachtio
 
-SWITCH_DECLARE(void) switch_log_printf(switch_text_channel_t, const char*,
-    const char*, int, const char*, switch_log_level_t, const char*, ...) {}
-
-SWITCH_DECLARE(switch_status_t) switch_mutex_init(switch_mutex_t** lock,
-    unsigned int, switch_memory_pool_t*) {
-  *lock = reinterpret_cast<switch_mutex_t*>(new std::recursive_mutex());
-  return SWITCH_STATUS_SUCCESS;
-}
-SWITCH_DECLARE(switch_status_t) switch_mutex_destroy(switch_mutex_t* lock) {
-  delete reinterpret_cast<std::recursive_mutex*>(lock);
-  return SWITCH_STATUS_SUCCESS;
-}
-SWITCH_DECLARE(switch_status_t) switch_mutex_lock(switch_mutex_t* lock) {
-  reinterpret_cast<std::recursive_mutex*>(lock)->lock();
-  return SWITCH_STATUS_SUCCESS;
-}
-SWITCH_DECLARE(switch_status_t) switch_mutex_trylock(switch_mutex_t* lock) {
-  return reinterpret_cast<std::recursive_mutex*>(lock)->try_lock()
-      ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
-}
-SWITCH_DECLARE(switch_status_t) switch_mutex_unlock(switch_mutex_t* lock) {
-  reinterpret_cast<std::recursive_mutex*>(lock)->unlock();
-  return SWITCH_STATUS_SUCCESS;
-}
-
 SWITCH_DECLARE(switch_channel_t*) switch_core_session_get_channel(
-    switch_core_session_t*) { return nullptr; }
-SWITCH_DECLARE(switch_memory_pool_t*) switch_core_session_get_pool(
     switch_core_session_t*) { return nullptr; }
 SWITCH_DECLARE(char*) switch_core_session_get_uuid(switch_core_session_t*) {
   static char uuid[] = "playout-endpoint-test";
   return uuid;
 }
-SWITCH_DECLARE(switch_status_t) switch_core_session_get_read_impl(
-    switch_core_session_t*, switch_codec_implementation_t* implementation) {
-  memset(implementation, 0, sizeof(*implementation));
-  return SWITCH_STATUS_SUCCESS;
-}
-SWITCH_DECLARE(const char*) switch_channel_get_variable_dup(switch_channel_t*,
-    const char*, switch_bool_t, int) { return nullptr; }
-SWITCH_DECLARE(void) switch_channel_set_flag_value(switch_channel_t*,
-    switch_channel_flag_t, uint32_t) {}
 SWITCH_DECLARE(void*) switch_channel_get_private(switch_channel_t*,
     const char*) { return live_fork; }
 SWITCH_DECLARE(void*) switch_core_media_bug_get_user_data(
@@ -110,10 +75,7 @@ class Call {
         bug_name, empty, 1, 1, stream_rate, ignore_event);
     live_fork = &fork_;
   }
-  ~Call() {
-    delete static_cast<drachtio::AudioPipe*>(fork_.pAudioPipe);
-    destroy_tech_pvt(&fork_);
-  }
+  ~Call() { destroy_tech_pvt(&fork_); }
 
   void begin(int response) { control("begin", response, true); }
   void end(int response) { control("end", response, true); }
