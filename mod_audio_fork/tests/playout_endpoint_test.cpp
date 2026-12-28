@@ -338,6 +338,108 @@ void interruption_during_the_silence_guard_cancels_the_endpoint() {
   expect_measured(&call, 2, 50);
 }
 
+void a_response_that_starts_during_playout_is_measured() {
+  Call call;
+  call.begin(1);
+  call.audio(40 * kFrameSamples);
+  call.end(1);
+  call.frames(10);
+  call.begin(2);
+  call.audio(50 * kFrameSamples);
+  call.end(2);
+  CHECK(call.frames_until_endpoint(2) == 30 + 50 + kGuardFrames);
+  call.frames(2 * kGuardFrames);
+  CHECK(call.endpoints(2) == 1);
+  CHECK(call.endpoints(1) == 0);
+  expect_measured(&call, 3, 50);
+}
+
+void every_response_of_a_long_overlap_keeps_its_own_ending() {
+  Call call;
+  for (int response = 1; response <= 6; ++response) {
+    call.begin(response);
+    call.audio(20 * kFrameSamples);
+    call.end(response);
+  }
+  CHECK(call.frames_until_endpoint(6) == 6 * 20 + kGuardFrames);
+  for (int response = 1; response <= 5; ++response) {
+    CHECK(call.endpoints(response) == 0);
+  }
+}
+
+void a_response_opened_early_does_not_hide_the_silence_before_it() {
+  Call call;
+  call.begin(1);
+  call.audio(20 * kFrameSamples);
+  call.end(1);
+  call.frames(5);
+  call.begin(2);
+  CHECK(call.frames_until_endpoint(1) == 15 + kGuardFrames);
+  call.audio(30 * kFrameSamples);
+  call.end(2);
+  CHECK(call.frames_until_endpoint(2) == 30 + kGuardFrames);
+  CHECK(call.endpoints(1) == 1);
+}
+
+void a_late_end_is_reported_even_if_the_next_response_plays_at_once() {
+  Call call;
+  call.begin(1);
+  call.audio(20 * kFrameSamples);
+  call.frames(20 + 2 * kGuardFrames);
+  call.end(1);
+  call.begin(2);
+  call.audio(30 * kFrameSamples);
+  call.end(2);
+  CHECK(call.frames_until_endpoint(1) == 1);
+  CHECK(call.frames_until_endpoint(2) == 29 + kGuardFrames);
+}
+
+void overlapping_responses_need_not_meet_on_a_frame() {
+  for (size_t extra : {1u, 37u, 80u, 81u, 159u}) {
+    Call call;
+    call.begin(1);
+    call.audio(20 * kFrameSamples + extra);
+    call.end(1);
+    call.frames(3);
+    call.begin(2);
+    call.audio(30 * kFrameSamples - extra);
+    call.end(2);
+    CHECK(call.frames_until_endpoint(2) == 17 + 30 + kGuardFrames);
+    CHECK(call.endpoints(1) == 0);
+  }
+}
+
+void overlapping_responses_play_their_last_samples() {
+  Call call;
+  call.begin(1);
+  call.audio(12 * kFrameSamples);
+  call.audio(kFrameSamples);
+  call.end(1);
+  call.frames(2);
+  call.begin(2);
+  call.audio(12 * kFrameSamples);
+  call.audio(kFrameSamples);
+  call.end(2);
+  CHECK(call.prebuffered() == 0);
+  CHECK(call.queued() == (11 + 13) * kFrameSamples);
+}
+
+void interrupting_an_overlapping_response_silences_both() {
+  Call call;
+  call.begin(1);
+  call.audio(40 * kFrameSamples);
+  call.end(1);
+  call.frames(5);
+  call.begin(2);
+  call.audio(40 * kFrameSamples);
+  CHECK(applied(call.invalidate(2)));
+  CHECK(call.queued() == 0);
+  call.frames(2 * kGuardFrames);
+  CHECK(call.endpoints(1) == 0);
+  CHECK(call.endpoints(2) == 0);
+  expect_measured(&call, 3, 50);
+}
+
 // Control messages arrive on the WebSocket thread while the media thread is
 // writing frames. Loud caller audio makes the media thread drop the running
 // measurement, so both threads keep reaching for the same epoch. An unguarded
@@ -390,6 +492,13 @@ int main() {
       TEST(legacy_mark_played_before_the_first_epoch_does_not_shift_the_ledger),
       TEST(other_buffer_clears_keep_measuring),
       TEST(interruption_during_the_silence_guard_cancels_the_endpoint),
+      TEST(a_response_that_starts_during_playout_is_measured),
+      TEST(every_response_of_a_long_overlap_keeps_its_own_ending),
+      TEST(a_response_opened_early_does_not_hide_the_silence_before_it),
+      TEST(a_late_end_is_reported_even_if_the_next_response_plays_at_once),
+      TEST(overlapping_responses_need_not_meet_on_a_frame),
+      TEST(overlapping_responses_play_their_last_samples),
+      TEST(interrupting_an_overlapping_response_silences_both),
       TEST(control_messages_race_with_the_media_thread_safely),
       TEST(unmeasured_interruption_does_not_disturb_later_measurement),
   };
