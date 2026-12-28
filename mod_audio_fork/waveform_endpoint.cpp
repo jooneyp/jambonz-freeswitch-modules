@@ -7,6 +7,7 @@
 #include <limits>
 #include <locale>
 #include <memory>
+#include <mutex>
 #include <sstream>
 
 namespace audio_fork {
@@ -414,6 +415,11 @@ struct WaveformEndpointDetector::Impl {
     maybe_finish(events);
   }
 
+  // Control messages and written frames reach the detector from different
+  // threads under different module locks. This one is innermost: nothing else
+  // is acquired while it is held.
+  std::recursive_mutex access;
+
   bool connected;
   bool enabled;
   bool call_epoch_locked;
@@ -458,6 +464,7 @@ bool WaveformEndpointDetector::valid_config(
 
 bool WaveformEndpointDetector::can_begin(
     const WaveformEpochConfig& config) const {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   if (!impl_->connected || !valid_config(config) || impl_->epoch) {
     return false;
   }
@@ -473,6 +480,7 @@ bool WaveformEndpointDetector::can_begin(
 }
 
 bool WaveformEndpointDetector::begin(const WaveformEpochConfig& config) {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   if (impl_->epoch) {
     impl_->abandon_epoch();
     return false;
@@ -508,6 +516,7 @@ bool WaveformEndpointDetector::begin(const WaveformEpochConfig& config) {
 
 bool WaveformEndpointDetector::can_end(
     const WaveformEpochConfig& config) const {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   return impl_->connected && impl_->epoch && impl_->epoch->enqueue_open &&
          same_config(impl_->epoch->config, config);
 }
@@ -515,6 +524,7 @@ bool WaveformEndpointDetector::can_end(
 bool WaveformEndpointDetector::end(const WaveformEpochConfig& config,
                                    bool odd_byte_uncertain,
                                    bool resampler_uncertain) {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   if (!can_end(config)) {
     if (impl_->epoch) {
       impl_->abandon_epoch();
@@ -534,6 +544,7 @@ bool WaveformEndpointDetector::end(const WaveformEpochConfig& config,
 }
 
 void WaveformEndpointDetector::note_samples_enqueued(size_t count) {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   if (count == 0) {
     return;
   }
@@ -553,6 +564,7 @@ std::vector<std::string> WaveformEndpointDetector::consume(
     const int16_t *final_samples,
     size_t sample_count,
     size_t real_samples_consumed) {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   std::vector<std::string> events;
   if (!base_samples || !final_samples) {
     return events;
@@ -604,10 +616,12 @@ std::vector<std::string> WaveformEndpointDetector::consume(
 }
 
 void WaveformEndpointDetector::suppress() {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   impl_->abandon_epoch();
 }
 
 void WaveformEndpointDetector::buffer_cleared(size_t dropped_real_samples) {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   impl_->abandon_epoch();
   const uint64_t outstanding =
       impl_->next_real_sample - impl_->consumed_real_sample;
@@ -620,19 +634,23 @@ void WaveformEndpointDetector::buffer_cleared(size_t dropped_real_samples) {
 }
 
 void WaveformEndpointDetector::disconnect() {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   impl_->connected = false;
   impl_->abandon_epoch();
 }
 
 bool WaveformEndpointDetector::enabled() const {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   return impl_->enabled;
 }
 
 bool WaveformEndpointDetector::epoch_open() const {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   return impl_->epoch && impl_->epoch->enqueue_open;
 }
 
 uint64_t WaveformEndpointDetector::next_real_sample_offset() const {
+  std::lock_guard<std::recursive_mutex> guard(impl_->access);
   return impl_->next_real_sample;
 }
 

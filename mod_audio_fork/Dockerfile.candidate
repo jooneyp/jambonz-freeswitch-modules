@@ -46,6 +46,13 @@ RUN set -eu; \
       tests/resampler_boundary_test.cpp waveform_endpoint.cpp \
       -lspeexdsp -o /tmp/resampler_boundary_test; \
     /tmp/resampler_boundary_test > /out/resampler_boundary_test.txt; \
+    g++ -std=c++11 -g -fsanitize=address,undefined \
+      -I/usr/local/freeswitch/include/freeswitch \
+      -I/tmp/libwebsockets/include -I/tmp/libwebsockets-build \
+      tests/playout_endpoint_test.cpp parser.cpp vector_math.cpp waveform_endpoint.cpp \
+      -L/usr/local/freeswitch/lib -lfreeswitch -lspeexdsp -pthread \
+      -o /tmp/playout_endpoint_test; \
+    /tmp/playout_endpoint_test > /out/playout_endpoint_test.txt; \
     gcc ${common_flags} -c mod_audio_fork.c -o /tmp/obj/mod_audio_fork.o; \
     for file in lws_glue.cpp parser.cpp audio_pipe.cpp vector_math.cpp waveform_endpoint.cpp; do \
       g++ ${common_flags} -std=c++11 -c "${file}" -o "/tmp/obj/${file%.cpp}.o"; \
