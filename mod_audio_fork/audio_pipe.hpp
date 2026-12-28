@@ -1,6 +1,8 @@
 #ifndef __AUDIO_PIPE_HPP__
 #define __AUDIO_PIPE_HPP__
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <list>
 #include <mutex>
@@ -12,7 +14,10 @@
 
 namespace drachtio {
 
-  class AudioPipe {
+  // Shared by the call and by the service thread: the call holds a reference
+  // while it may send or close, the pending lists and m_socket_ref hold one while
+  // a socket can still raise callbacks. Whichever lets go last frees the object.
+  class AudioPipe : public std::enable_shared_from_this<AudioPipe> {
   public:
     enum LwsState_t {
       LWS_CLIENT_IDLE,
@@ -31,7 +36,7 @@ namespace drachtio {
       BINARY
     };
     typedef void (*log_emit_function)(int level, const char *line);
-    typedef void (*notifyHandler_t)(const char *sessionId, const char* bugname, NotifyEvent_t event, const char* message, const char* binary, size_t binary_len );
+    typedef void (*notifyHandler_t)(const AudioPipe* pipe, const char *sessionId, const char* bugname, NotifyEvent_t event, const char* message, const char* binary, size_t binary_len );
 
     struct lws_per_vhost_data {
       struct lws_context *context;
@@ -105,26 +110,30 @@ namespace drachtio {
     static std::mutex mutex_connects;
     static std::mutex mutex_disconnects;
     static std::mutex mutex_writes;
-    static std::list<AudioPipe*> pendingConnects;
-    static std::list<AudioPipe*> pendingDisconnects;
-    static std::list<AudioPipe*> pendingWrites;
+    static std::list<std::shared_ptr<AudioPipe>> pendingConnects;
+    static std::list<std::shared_ptr<AudioPipe>> pendingDisconnects;
+    static std::list<std::shared_ptr<AudioPipe>> pendingWrites;
     static log_emit_function logger;
 
     static std::mutex mapMutex;
     static bool stopFlag;
 
-    static AudioPipe* findAndRemovePendingConnect(struct lws *wsi);
+    static std::shared_ptr<AudioPipe> findAndRemovePendingConnect(struct lws *wsi);
     static AudioPipe* findPendingConnect(struct lws *wsi);
-    static void addPendingConnect(AudioPipe* ap);
-    static void addPendingDisconnect(AudioPipe* ap);
-    static void addPendingWrite(AudioPipe* ap);
+    static void addPendingConnect(const std::shared_ptr<AudioPipe>& ap);
+    static void addPendingDisconnect(const std::shared_ptr<AudioPipe>& ap);
+    static void addPendingWrite(const std::shared_ptr<AudioPipe>& ap);
     static void processPendingConnects(lws_per_vhost_data *vhd);
     static void processPendingDisconnects(lws_per_vhost_data *vhd);
     static void processPendingWrites(void);
     
     bool connect_client(struct lws_per_vhost_data *vhd);
 
-    LwsState_t m_state;
+    // Written by the service thread, except for close() moving CONNECTED to
+    // DISCONNECTING. m_wsi is only valid in those two states.
+    std::atomic<LwsState_t> m_state;
+    // Set from the handshake until the socket is closed.
+    std::shared_ptr<AudioPipe> m_socket_ref;
     std::string m_uuid;
     std::string m_host;
     std::string m_bugname;
