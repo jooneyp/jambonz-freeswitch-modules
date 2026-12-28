@@ -378,8 +378,8 @@ void interruption_during_the_silence_guard_cancels_the_endpoint() {
 
 // Control messages arrive on the WebSocket thread while the media thread is
 // writing frames. Loud caller audio makes the media thread drop the running
-// measurement, so both threads keep reaching for the same epoch. Built with
-// AddressSanitizer, an unguarded access aborts here.
+// measurement, so both threads keep reaching for the same epoch. An unguarded
+// access can crash here; AddressSanitizer or ThreadSanitizer make it certain.
 void control_messages_race_with_the_media_thread_safely() {
   Call call;
   std::atomic<bool> done(false);

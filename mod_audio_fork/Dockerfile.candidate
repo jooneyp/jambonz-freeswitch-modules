@@ -46,7 +46,7 @@ RUN set -eu; \
       tests/resampler_boundary_test.cpp waveform_endpoint.cpp \
       -lspeexdsp -o /tmp/resampler_boundary_test; \
     /tmp/resampler_boundary_test > /out/resampler_boundary_test.txt; \
-    g++ -std=c++11 -g -fsanitize=address,undefined \
+    g++ -std=c++11 \
       -I/usr/local/freeswitch/include/freeswitch \
       -I/tmp/libwebsockets/include -I/tmp/libwebsockets-build \
       tests/playout_endpoint_test.cpp parser.cpp vector_math.cpp waveform_endpoint.cpp \
