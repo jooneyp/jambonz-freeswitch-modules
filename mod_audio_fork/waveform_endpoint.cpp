@@ -6,7 +6,6 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
-#include <memory>
 #include <mutex>
 #include <sstream>
 
@@ -297,24 +296,15 @@ uint64_t AudioEpochInvalidation::write_frame_boundary_end_phone_sample_8k()
 }
 
 struct WaveformEndpointDetector::Impl {
-  enum class BoundaryType {
-    kBegin,
-    kEnd,
-  };
-
-  struct Boundary {
-    BoundaryType type;
-    uint64_t real_sample_offset;
-  };
-
+  // One response: the real samples [begin_sample, end_sample) and the silence
+  // that follows them. end_sample is set once enqueue_open is false.
   struct Epoch {
     WaveformEpochConfig config;
     uint64_t serial;
     uint64_t begin_sample;
     uint64_t end_sample;
     bool enqueue_open;
-    bool begin_consumed;
-    bool end_consumed;
+    bool measurable;
     bool seen_active;
     uint64_t silence_samples;
     uint64_t last_active_sample;
@@ -333,74 +323,63 @@ struct WaveformEndpointDetector::Impl {
         next_serial(1),
         subframe_count(0),
         subframe_serial(0),
-        subframe_mixed(false),
+        subframe_unowned(false),
         subframe_real_end(0) {}
 
-  void abandon_epoch() {
-    boundaries.clear();
-    epoch.reset();
+  bool enqueue_open() const {
+    return !epochs.empty() && epochs.back().enqueue_open;
   }
 
-  bool tracking() const {
-    return epoch && epoch->begin_consumed;
+  // The epoch the phone is hearing, or null outside every epoch.
+  Epoch* playing() {
+    return !epochs.empty() &&
+            epochs.front().begin_sample <= consumed_real_sample
+        ? &epochs.front() : nullptr;
   }
 
-  void process_boundaries(std::vector<std::string> *events) {
-    while (!boundaries.empty() &&
-           boundaries.front().real_sample_offset == consumed_real_sample) {
-      const Boundary boundary = boundaries.front();
-      boundaries.pop_front();
-      if (!epoch) {
-        continue;
+  bool oldest_played_out() const {
+    return !epochs.empty() && !epochs.front().enqueue_open &&
+           epochs.front().end_sample <= consumed_real_sample;
+  }
+
+  void finish_silent_epoch(std::vector<std::string> *events) {
+    if (oldest_played_out() &&
+        epochs.front().silence_samples >= kTrailingSilenceSamples) {
+      const Epoch& epoch = epochs.front();
+      if (epoch.measurable && epoch.seen_active) {
+        events->push_back(endpoint_json(epoch.config, epoch.end_sample,
+                                        epoch.last_active_sample));
       }
-      if (boundary.type == BoundaryType::kBegin) {
-        if (epoch->begin_consumed) {
-          abandon_epoch();
-          return;
-        }
-        epoch->begin_consumed = true;
-      } else {
-        if (!epoch->begin_consumed || epoch->end_consumed) {
-          abandon_epoch();
-          return;
-        }
-        epoch->end_consumed = true;
-        maybe_finish(events);
-      }
-    }
-    if (!boundaries.empty() &&
-        boundaries.front().real_sample_offset < consumed_real_sample) {
-      abandon_epoch();
+      epochs.pop_front();
     }
   }
 
-  void maybe_finish(std::vector<std::string> *events) {
-    if (!epoch || !epoch->end_consumed ||
-        epoch->silence_samples < kTrailingSilenceSamples) {
-      return;
+  // The next real sample belongs to a later response. If it comes before the
+  // silence guard is over, the response before it has no guard to report.
+  void yield_to_next_epoch() {
+    while (oldest_played_out()) {
+      epochs.pop_front();
     }
-    if (epoch->seen_active) {
-      events->push_back(endpoint_json(epoch->config, epoch->end_sample,
-                                      epoch->last_active_sample));
-    }
-    abandon_epoch();
   }
 
   void analyze_subframe(std::vector<std::string> *events) {
-    if (epoch && subframe_mixed) {
-      abandon_epoch();
+    Epoch* epoch = playing();
+    if (!epoch) {
       return;
     }
-    if (!epoch || subframe_serial == 0 ||
-        subframe_serial != epoch->serial) {
+    if (subframe_unowned) {
+      epoch->measurable = false;
+      return;
+    }
+    // Two responses in one subframe: its energy tells nothing about either.
+    if (subframe_serial != epoch->serial) {
       return;
     }
 
     const double base_rms =
         normalized_rms(base_subframe, kAnalysisSubframeSamples);
     if (base_rms >= epoch->config.threshold_rms) {
-      abandon_epoch();
-      return;
+      epoch->measurable = false;
     }
 
     const double final_rms =
@@ -412,7 +391,13 @@ struct WaveformEndpointDetector::Impl {
     } else {
       epoch->silence_samples += kAnalysisSubframeSamples;
     }
-    maybe_finish(events);
+    finish_silent_epoch(events);
+  }
+
+  void start_subframe() {
+    subframe_count = 0;
+    subframe_serial = 0;
+    subframe_unowned = false;
   }
 
   // Control messages and written frames reach the detector from different
@@ -430,12 +415,12 @@ struct WaveformEndpointDetector::Impl {
   uint64_t consumed_real_sample;
   uint64_t physical_sample;
   uint64_t next_serial;
-  std::deque<Boundary> boundaries;
-  std::unique_ptr<Epoch> epoch;
+  // Oldest first. Only the last one can still be open for more samples.
+  std::deque<Epoch> epochs;
 
   size_t subframe_count;
   uint64_t subframe_serial;
-  bool subframe_mixed;
+  bool subframe_unowned;
   uint64_t subframe_real_end;
   int16_t base_subframe[kAnalysisSubframeSamples];
   int16_t final_subframe[kAnalysisSubframeSamples];
@@ -465,7 +450,7 @@ bool WaveformEndpointDetector::valid_config(
 bool WaveformEndpointDetector::can_begin(
     const WaveformEpochConfig& config) const {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
-  if (!impl_->connected || !valid_config(config) || impl_->epoch) {
+  if (!impl_->connected || !valid_config(config) || impl_->enqueue_open()) {
     return false;
   }
   if (impl_->call_epoch_locked &&
@@ -481,8 +466,8 @@ bool WaveformEndpointDetector::can_begin(
 
 bool WaveformEndpointDetector::begin(const WaveformEpochConfig& config) {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
-  if (impl_->epoch) {
-    impl_->abandon_epoch();
+  if (impl_->enqueue_open()) {
+    impl_->epochs.clear();
     return false;
   }
   if (!can_begin(config)) {
@@ -497,28 +482,25 @@ bool WaveformEndpointDetector::begin(const WaveformEpochConfig& config) {
   impl_->last_response_epoch = config.response_epoch;
   impl_->have_response_epoch = true;
 
-  impl_->epoch.reset(new Impl::Epoch{
+  impl_->epochs.push_back(Impl::Epoch{
       config,
       impl_->next_serial++,
       impl_->next_real_sample,
       0,
       true,
-      false,
-      false,
+      true,
       false,
       0,
       0,
   });
-  impl_->boundaries.push_back(
-      {Impl::BoundaryType::kBegin, impl_->next_real_sample});
   return true;
 }
 
 bool WaveformEndpointDetector::can_end(
     const WaveformEpochConfig& config) const {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
-  return impl_->connected && impl_->epoch && impl_->epoch->enqueue_open &&
-         same_config(impl_->epoch->config, config);
+  return impl_->connected && impl_->enqueue_open() &&
+         same_config(impl_->epochs.back().config, config);
 }
 
 bool WaveformEndpointDetector::end(const WaveformEpochConfig& config,
@@ -526,20 +508,16 @@ bool WaveformEndpointDetector::end(const WaveformEpochConfig& config,
                                    bool resampler_uncertain) {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
   if (!can_end(config)) {
-    if (impl_->epoch) {
-      impl_->abandon_epoch();
-    }
+    impl_->epochs.clear();
     return false;
   }
 
-  impl_->epoch->enqueue_open = false;
-  impl_->epoch->end_sample = impl_->next_real_sample;
+  Impl::Epoch& epoch = impl_->epochs.back();
+  epoch.enqueue_open = false;
+  epoch.end_sample = impl_->next_real_sample;
   if (odd_byte_uncertain || resampler_uncertain) {
-    impl_->abandon_epoch();
-    return true;
+    epoch.measurable = false;
   }
-  impl_->boundaries.push_back(
-      {Impl::BoundaryType::kEnd, impl_->next_real_sample});
   return true;
 }
 
@@ -550,11 +528,11 @@ void WaveformEndpointDetector::note_samples_enqueued(size_t count) {
   }
   if (count > std::numeric_limits<uint64_t>::max() -
                   impl_->next_real_sample) {
-    impl_->abandon_epoch();
+    impl_->epochs.clear();
     return;
   }
-  if (impl_->epoch && !impl_->epoch->enqueue_open) {
-    impl_->abandon_epoch();
+  if (!impl_->enqueue_open()) {
+    impl_->epochs.clear();
   }
   impl_->next_real_sample += count;
 }
@@ -572,7 +550,7 @@ std::vector<std::string> WaveformEndpointDetector::consume(
   if (real_samples_consumed > sample_count ||
       real_samples_consumed >
           impl_->next_real_sample - impl_->consumed_real_sample) {
-    impl_->abandon_epoch();
+    impl_->epochs.clear();
     return events;
   }
   if (!impl_->enabled) {
@@ -581,16 +559,18 @@ std::vector<std::string> WaveformEndpointDetector::consume(
     return events;
   }
 
-  impl_->process_boundaries(&events);
+  impl_->finish_silent_epoch(&events);
   for (size_t i = 0; i < sample_count; ++i) {
-    impl_->process_boundaries(&events);
-    const uint64_t serial =
-        impl_->tracking() ? impl_->epoch->serial : 0;
+    if (i < real_samples_consumed) {
+      impl_->yield_to_next_epoch();
+    }
+    const Impl::Epoch* epoch = impl_->playing();
+    const uint64_t serial = epoch ? epoch->serial : 0;
     if (impl_->subframe_count == 0) {
       impl_->subframe_serial = serial;
-      impl_->subframe_mixed = false;
-    } else if (serial != impl_->subframe_serial) {
-      impl_->subframe_mixed = true;
+    } else if (serial != impl_->subframe_serial &&
+               (serial == 0 || impl_->subframe_serial == 0)) {
+      impl_->subframe_unowned = true;
     }
 
     impl_->base_subframe[impl_->subframe_count] = base_samples[i];
@@ -598,7 +578,7 @@ std::vector<std::string> WaveformEndpointDetector::consume(
 
     if (i < real_samples_consumed) {
       ++impl_->consumed_real_sample;
-      impl_->process_boundaries(&events);
+      impl_->finish_silent_epoch(&events);
     }
     impl_->subframe_real_end = impl_->consumed_real_sample;
     ++impl_->subframe_count;
@@ -606,37 +586,32 @@ std::vector<std::string> WaveformEndpointDetector::consume(
 
     if (impl_->subframe_count == kAnalysisSubframeSamples) {
       impl_->analyze_subframe(&events);
-      impl_->subframe_count = 0;
-      impl_->subframe_serial = 0;
-      impl_->subframe_mixed = false;
+      impl_->start_subframe();
     }
   }
-  impl_->process_boundaries(&events);
   return events;
 }
 
 void WaveformEndpointDetector::suppress() {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
-  impl_->abandon_epoch();
+  impl_->epochs.clear();
 }
 
 void WaveformEndpointDetector::buffer_cleared(size_t dropped_real_samples) {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
-  impl_->abandon_epoch();
+  impl_->epochs.clear();
   const uint64_t outstanding =
       impl_->next_real_sample - impl_->consumed_real_sample;
   const uint64_t dropped =
       std::min<uint64_t>(dropped_real_samples, outstanding);
   impl_->consumed_real_sample += dropped;
-  impl_->subframe_count = 0;
-  impl_->subframe_serial = 0;
-  impl_->subframe_mixed = false;
+  impl_->start_subframe();
 }
 
 void WaveformEndpointDetector::disconnect() {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
   impl_->connected = false;
-  impl_->abandon_epoch();
+  impl_->epochs.clear();
 }
 
 bool WaveformEndpointDetector::enabled() const {
@@ -646,7 +621,7 @@ bool WaveformEndpointDetector::enabled() const {
 
 bool WaveformEndpointDetector::epoch_open() const {
   std::lock_guard<std::recursive_mutex> guard(impl_->access);
-  return impl_->epoch && impl_->epoch->enqueue_open;
+  return impl_->enqueue_open();
 }
 
 uint64_t WaveformEndpointDetector::next_real_sample_offset() const {
